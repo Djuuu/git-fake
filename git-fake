@@ -1,0 +1,610 @@
+#!/usr/bin/env bash
+#
+# git-fake - generate a fake Git repository for demos and testing.
+#
+# Builds a throwaway repo with realistic-looking (lightly humorous) commit
+# messages, a configurable branch/merge topology, and realistic commit dates
+# driven by a virtual clock. Commits are empty (--allow-empty).
+# Pure bash + git, no other dependencies.
+
+##  Globals  ##################################################################
+
+GIT_FAKE_TARGET=""                 # positional [target-dir]
+GIT_FAKE_PRESET=""                 # -p|--preset
+
+GIT_FAKE_BASE_BRANCH=""            # --base-branch
+GIT_FAKE_TRUNK=""                  # --trunk
+GIT_FAKE_MERGED=""                 # --merged
+GIT_FAKE_BRANCHES=""               # -b|--branches
+GIT_FAKE_COMMITS_PER_BRANCH=""     # -c|--commits-per-branch
+GIT_FAKE_SEED=""                   # -s|--seed; empty = non-deterministic
+GIT_FAKE_START=""                  # --start-date
+GIT_FAKE_FORCE=0                   # -f|--force
+GIT_FAKE_RM=0                      # --rm
+
+GIT_FAKE_NO_COLORS="${GIT_FAKE_NO_COLORS:-0}"
+
+GIT_FAKE_NOW=                      # virtual clock, epoch seconds
+GIT_FAKE_REPO=                     # absolute path to the working copy (== target)
+GIT_FAKE_REMOTES=                  # absolute path to <repo>/.remotes
+
+GIT_FAKE_AUTHOR_NAME="Ada Lovelace"
+GIT_FAKE_AUTHOR_EMAIL="ada@example.com"
+
+declare -A GIT_FAKE_USED_NAMES=()  # branch-name uniqueness
+declare -a GIT_FAKE_EVENTS=()      # generated branch events
+
+##  Presentation  #############################################################
+
+has_terminal_colors() {
+    [[ -n ${TERM:-} && ${TERM} != dumb ]] \
+        && command -v tput > /dev/null 2>&1 \
+        && [[ $(tput -T"$TERM" colors 2> /dev/null || echo 0) -ge 8 ]]
+}
+
+has_colors() {
+    [[ $GIT_FAKE_NO_COLORS != 1 ]] && has_terminal_colors
+}
+
+# shellcheck disable=SC2034  # style vars are reached through ${!style}
+colorize() {
+    local input=$1
+    shift
+
+    if ! has_colors; then
+        printf '%b' "$input"
+        return
+    fi
+
+    local red=$'\e[31m'    green=$'\e[32m'  yellow=$'\e[33m'
+    local blue=$'\e[34m'   gray=$'\e[90m'   bold=$'\e[1m'
+    local reset=$'\e[0m'
+
+    local style
+    for style in "$@"; do
+        printf '%s' "${!style}"
+    done
+    printf '%b%s' "$input" "$reset"
+}
+
+echolor() {
+    colorize "$1\n" "${@:2}"
+}
+
+error() {
+    echolor "$1" red >&2
+}
+
+usage() {
+    local b='' u='' r=''
+    if has_colors; then b=$'\e[1m'; u=$'\e[4m'; r=$'\e[0m'; fi
+
+    cat << EOF
+${b}NAME${r}
+    ${b}git-fake${r} - generate a fake Git repository for demos and testing
+
+${b}SYNOPSIS${r}
+    ${b}git-fake${r} [${u}target-dir${r}] [${u}options${r}]
+
+${b}DESCRIPTION${r}
+    Generates a disposable Git repository with humorous conventional-commit
+    messages, a configurable branch/merge topology and realistic commit dates.
+    All branches are pushed to a local bare remote named 'origin'.
+
+    ${u}target-dir${r} defaults to ./git-fake-demo and IS the working repository:
+        <target-dir>            the working repository
+        <target-dir>/.remotes   bare remotes; self-ignoring, so status stays clean
+        <target-dir>/.remotes/origin
+
+    Naming ${u}target-dir${r} after your subject makes for a better demo, since its
+    basename is what a tool under demonstration will display.
+
+${b}OPTIONS${r}
+    ${b}-p${r}, ${b}--preset${r} ${u}NAME${r}
+        Preset bundle of defaults (default: simple).
+        Explicit options always win over preset values.
+
+    ${b}--base-branch${r} ${u}NAME${r}
+        Trunk branch name (default: main).
+
+    ${b}--trunk${r} ${u}N${r}
+        Total plain commits on the trunk, including the initial one
+        (default: 5).
+
+    ${b}--merged${r} ${u}N${r}
+        Branches merged back into the trunk with --no-ff, then deleted
+        (default: 2). The merge bubble keeps the branch name.
+
+    ${b}-b${r}, ${b}--branches${r} ${u}N${r}
+        Active branches left open/unmerged (default: 2).
+
+    ${b}-c${r}, ${b}--commits-per-branch${r} ${u}K${r}
+        Maximum commits per branch; each branch gets 1..K (default: 3).
+
+    ${b}-s${r}, ${b}--seed${r} ${u}N${r}
+        Seed the RNG. The same seed reproduces the same topology, branch
+        names and messages. Commit SHAs are not guaranteed to match.
+
+    ${b}--start-date${r} ${u}STR${r}
+        Virtual-clock start, in any format GNU 'date -d' accepts
+        (default: 2025-01-06 09:00:00).
+
+    ${b}-f${r}, ${b}--force${r}
+        Overwrite ${u}target-dir${r} if it exists and is not empty.
+
+    ${b}--rm${r}
+        Delete the generated repository right after printing the graph,
+        without asking. Useful for a throwaway look at a topology.
+
+    ${b}--list-presets${r}
+        List available presets and exit.
+
+    ${b}-h${r}, ${b}--usage${r}
+        Show this help and exit.
+
+${b}ENVIRONMENT${r}
+    ${b}GIT_FAKE_NO_COLORS${r}
+        Set to 1 to disable colored output.
+
+${b}EXAMPLES${r}
+    git-fake
+    git-fake --seed 42 /tmp/demo
+    git-fake --trunk 8 --merged 3 --branches 4 -c 5 /tmp/demo --force
+    git-fake --trunk 12 --merged 3 --rm /tmp/scratch
+EOF
+}
+
+##  Message & branch-name pools  ##############################################
+# shellcheck disable=SC2034  # pools are reached by name, through pick()'s nameref
+
+GIT_FAKE_TYPES=(
+    "feat" "feat(auth)" "feat(ui)" "feat(api)"
+    "fix" "fix(parser)" "fix(ci)"
+    "chore" "chore(deps)"
+    "refactor" "perf" "docs" "test" "style"
+    "wip" "revert" "build(release)"
+)
+
+# shellcheck disable=SC2034
+GIT_FAKE_SUBJECTS=(
+    "it compiles, ship it"
+    "bribe the flaky test into passing"
+    "reticulate the splines"
+    "stop the server from judging my code"
+    "undo yesterday's cleverness"
+    "make the linter stop shouting"
+    "appease the type checker"
+    "remove the code nobody dared touch"
+    "add more logs to find the missing log"
+    "fix the fix that fixed the fix"
+    "blame the cache, not the developer"
+    "summon the deploy gods"
+    "unbreak what i broke at 4pm on a friday"
+    "convince the CI it is not haunted"
+    "delete 300 lines, feel nothing"
+    "rename things until it makes sense"
+    "handle the edge case we swore was impossible"
+    "teach the parser about apostrophes"
+    "stop leaking memory into the void"
+    "make it work, make it right, make it 2am"
+)
+
+# shellcheck disable=SC2034
+GIT_FAKE_BRANCH_KINDS=(feature fix chore refactor hotfix)
+
+# shellcheck disable=SC2034
+GIT_FAKE_BRANCH_NOUNS=(
+    login parser cache search export import auth billing dashboard
+    onboarding notifications retry-logic dark-mode rate-limit webhooks
+    pagination avatars tooltips
+)
+
+##  Seeded RNG  ###############################################################
+#
+# Determinism is opt-in, via --seed.
+#
+# IMPORTANT: every $RANDOM read must happen in the MAIN shell -- never inside
+# $( ) or < ( ). Bash 5 deliberately reseeds $RANDOM in subshells (mixing in the
+# PID) so two forks don't return identical values. A draw inside a subshell is
+# therefore PID-dependent AND does not advance the parent's stream, which would
+# break --seed outright (same seed => different messages/topology). That is why
+# the helpers below return through the $REPLY global instead of echoing.
+
+seed_rng() {
+    if [[ -n $GIT_FAKE_SEED ]]; then
+        RANDOM=$GIT_FAKE_SEED
+    else
+        RANDOM=$(($(date +%s) ^ $$))
+    fi
+}
+
+pick() {
+    local -n _pool=$1
+    REPLY=${_pool[$((RANDOM % ${#_pool[@]}))]}
+}
+
+random_message() {
+    local type subject
+    pick GIT_FAKE_TYPES
+    type=$REPLY
+    pick GIT_FAKE_SUBJECTS
+    subject=$REPLY
+    REPLY="$type: $subject"
+}
+
+unique_branch_name() {
+    local kind noun name n=2
+    pick GIT_FAKE_BRANCH_KINDS
+    kind=$REPLY
+    pick GIT_FAKE_BRANCH_NOUNS
+    noun=$REPLY
+
+    name="$kind/$noun"
+    while [[ -n ${GIT_FAKE_USED_NAMES[$name]:-} ]]; do
+        name="$kind/$noun-$n"
+        n=$((n + 1))
+    done
+
+    GIT_FAKE_USED_NAMES[$name]=1
+    REPLY=$name
+}
+
+##  Virtual clock  ############################################################
+
+# Between two commits: 5 minutes to 2 hours.
+# shellcheck disable=SC2120  # min/max are named for readability; callers use the defaults
+tick() {
+    local min=${1:-300} max=${2:-7200}
+    GIT_FAKE_NOW=$((GIT_FAKE_NOW + min + RANDOM % (max - min + 1)))
+}
+
+# At a branch seam: 4 hours to 2 days.
+# shellcheck disable=SC2120  # min/max are named for readability; callers use the defaults
+jump() {
+    local min=${1:-14400} max=${2:-172800}
+    GIT_FAKE_NOW=$((GIT_FAKE_NOW + min + RANDOM % (max - min + 1)))
+}
+
+##  Git helpers  ##############################################################
+
+# Identity is set once in the demo repo's .git/config, so it covers plain
+# commits AND merge commits with no per-call environment. Dates have no config
+# equivalent, hence git_dated() below.
+configure_identity() {
+    git config user.name  "$GIT_FAKE_AUTHOR_NAME"  || exit "$ERR_GIT"
+    git config user.email "$GIT_FAKE_AUTHOR_EMAIL" || exit "$ERR_GIT"
+}
+
+# Run a commit-creating git command on the virtual clock.
+git_dated() {
+    local d="@$GIT_FAKE_NOW +0000"
+    GIT_AUTHOR_DATE="$d" GIT_COMMITTER_DATE="$d" git "$@"
+}
+
+commit() {
+    local msg=$1
+    [[ -z $msg ]] && { random_message; msg=$REPLY; }
+
+    git_dated commit --allow-empty -q -m "$msg" || {
+        error "commit failed: $msg"
+        exit "$ERR_GIT"
+    }
+    tick
+}
+
+# The bare remotes live inside the working copy, so they must be hidden from it.
+# A self-ignoring .gitignore inside .remotes/: '*' matches every entry there,
+# the .gitignore included, so the whole directory holds nothing but ignored
+# files -- and git does not list such a directory at all. `git status` stays
+# clean, and the rule sits next to what it describes rather than off in
+# .git/info/exclude.
+exclude_remotes_dir() {
+    printf '*\n' > "$GIT_FAKE_REMOTES/.gitignore" || exit "$ERR_USER"
+}
+
+add_remote() {
+    local name=$1
+    # $GIT_FAKE_REMOTES is absolute: we have already cd'd into the working copy,
+    # and a relative path would re-resolve against it.
+    git init -q --bare -b "$GIT_FAKE_BASE_BRANCH" "$GIT_FAKE_REMOTES/$name" || exit "$ERR_GIT"
+    git remote add "$name" "$GIT_FAKE_REMOTES/$name" || exit "$ERR_GIT"
+}
+
+push_all_to() {
+    local remote=$1 ref
+    while IFS= read -r ref; do
+        git push -q "$remote" "refs/heads/$ref:refs/heads/$ref" || exit "$ERR_GIT"
+    done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
+}
+
+##  Generation engine  ########################################################
+
+# Fill GIT_FAKE_EVENTS with a seeded interleave of "merge" and "active" events.
+build_events() {
+    GIT_FAKE_EVENTS=()
+
+    local i j tmp
+    for ((i = 0; i < GIT_FAKE_MERGED; i++));   do GIT_FAKE_EVENTS+=(merge);  done
+    for ((i = 0; i < GIT_FAKE_BRANCHES; i++)); do GIT_FAKE_EVENTS+=(active); done
+
+    # Fisher-Yates, in-shell (see the $RANDOM note above)
+    for ((i = ${#GIT_FAKE_EVENTS[@]} - 1; i > 0; i--)); do
+        j=$((RANDOM % (i + 1)))
+        tmp=${GIT_FAKE_EVENTS[i]}
+        GIT_FAKE_EVENTS[i]=${GIT_FAKE_EVENTS[j]}
+        GIT_FAKE_EVENTS[j]=$tmp
+    done
+}
+
+# Fork from the current trunk tip, commit, come back to the trunk.
+branch_off() {
+    local name=$1 size=$2 i
+    git switch -q -c "$name" || exit "$ERR_GIT"
+    for ((i = 0; i < size; i++)); do
+        commit
+    done
+    git switch -q "$GIT_FAKE_BASE_BRANCH" || exit "$ERR_GIT"
+}
+
+do_merged_branch() {
+    local size=$1 name
+    unique_branch_name
+    name=$REPLY
+
+    branch_off "$name" "$size"
+    jump  # time passes before the merge lands
+
+    # git_dated, else the merge commit would get today's date and break the clock
+    git_dated merge -q --no-ff -m "Merge branch '$name'" "$name" || {
+        error "merge failed: $name"
+        exit "$ERR_GIT"
+    }
+    tick
+
+    # Delete the merged branch, as a real workflow would. -d (not -D) refuses
+    # unless it really is merged, so this doubles as an assertion.
+    # Nothing to delete on the remote: push_all_to runs at the end, and the ref
+    # is gone by then, so it is never published in the first place.
+    git branch -q -d "$name" || exit "$ERR_GIT"
+}
+
+do_active_branch() {
+    local size=$1 name
+    unique_branch_name
+    name=$REPLY
+
+    branch_off "$name" "$size"
+}
+
+build_repo() {
+    # HEAD is already on the unborn base branch (git init -b), so this creates
+    # it. No 'switch -c': the branch already exists and that would error.
+    commit "chore: initial commit"
+
+    build_events
+
+    local trunk_left=$((GIT_FAKE_TRUNK - 1))
+    local count=${#GIT_FAKE_EVENTS[@]}
+    local gap=0
+    ((count > 0)) && gap=$((trunk_left / (count + 1)))
+
+    local event i size
+    for event in "${GIT_FAKE_EVENTS[@]}"; do
+        for ((i = 0; i < gap && trunk_left > 0; i++)); do
+            commit
+            trunk_left=$((trunk_left - 1))
+        done
+
+        jump  # time passes before a new branch
+        size=$((1 + RANDOM % GIT_FAKE_COMMITS_PER_BRANCH))
+
+        if [[ $event == merge ]]; then
+            do_merged_branch "$size"
+        else
+            do_active_branch "$size"
+        fi
+    done
+
+    while ((trunk_left > 0)); do
+        commit
+        trunk_left=$((trunk_left - 1))
+    done
+
+    push_all_to origin
+    git switch -q "$GIT_FAKE_BASE_BRANCH" || exit "$ERR_GIT"
+}
+
+##  Presets  ##################################################################
+#
+# A preset is just a named bundle of default knob values. ':=' never overwrites
+# an already-set value, so precedence falls out for free:
+#   CLI flag > preset > baseline default
+
+preset_simple() {
+    : "${GIT_FAKE_BASE_BRANCH:=main}"
+    : "${GIT_FAKE_TRUNK:=5}"
+    : "${GIT_FAKE_MERGED:=2}"
+    : "${GIT_FAKE_BRANCHES:=2}"
+    : "${GIT_FAKE_COMMITS_PER_BRANCH:=3}"
+}
+
+apply_baseline_defaults() {
+    : "${GIT_FAKE_BASE_BRANCH:=main}"
+    : "${GIT_FAKE_TRUNK:=5}"
+    : "${GIT_FAKE_MERGED:=2}"
+    : "${GIT_FAKE_BRANCHES:=2}"
+    : "${GIT_FAKE_COMMITS_PER_BRANCH:=3}"
+    : "${GIT_FAKE_START:=2025-01-06 09:00:00}"
+    : "${GIT_FAKE_TARGET:=./git-fake-demo}"
+}
+
+list_presets() {
+    local fn name
+    for fn in $(declare -F | awk '{print $3}' | grep '^preset_'); do
+        name=${fn#preset_}
+        printf '%s\n' "${name//_/-}"
+    done
+}
+
+##  Arguments  ################################################################
+
+is_uint() {
+    [[ $1 =~ ^[0-9]+$ ]]
+}
+
+require_value() {
+    if [[ $# -lt 2 || -z $2 ]]; then
+        error "Option $1 requires a value"
+        exit "$ERR_USER"
+    fi
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -p | --preset)
+                require_value "$@"; GIT_FAKE_PRESET=$2; shift 2 ;;
+            --base-branch)
+                require_value "$@"; GIT_FAKE_BASE_BRANCH=$2; shift 2 ;;
+            --trunk)
+                require_value "$@"; GIT_FAKE_TRUNK=$2; shift 2 ;;
+            --merged)
+                require_value "$@"; GIT_FAKE_MERGED=$2; shift 2 ;;
+            -b | --branches)
+                require_value "$@"; GIT_FAKE_BRANCHES=$2; shift 2 ;;
+            -c | --commits-per-branch)
+                require_value "$@"; GIT_FAKE_COMMITS_PER_BRANCH=$2; shift 2 ;;
+            -s | --seed)
+                require_value "$@"; GIT_FAKE_SEED=$2; shift 2 ;;
+            --start-date)
+                require_value "$@"; GIT_FAKE_START=$2; shift 2 ;;
+            -f | --force)
+                GIT_FAKE_FORCE=1; shift ;;
+            --rm)
+                GIT_FAKE_RM=1; shift ;;
+            --list-presets)
+                list_presets; exit 0 ;;
+            -h | --usage | --help)
+                usage; exit 0 ;;
+            -*)
+                error "Unknown option: $1"
+                exit "$ERR_USER"
+                ;;
+            *)
+                if [[ -n $GIT_FAKE_TARGET ]]; then
+                    error "Unexpected argument: $1"
+                    exit "$ERR_USER"
+                fi
+                GIT_FAKE_TARGET=$1
+                shift
+                ;;
+        esac
+    done
+}
+
+validate_args() {
+    local knob name value
+    for knob in TRUNK MERGED BRANCHES COMMITS_PER_BRANCH; do
+        name="GIT_FAKE_$knob"
+        value=${!name}
+        if ! is_uint "$value"; then
+            name=${knob,,}
+            error "--${name//_/-} must be a non-negative integer (got: '$value')"
+            exit "$ERR_USER"
+        fi
+    done
+
+    if ((GIT_FAKE_TRUNK < 1)); then
+        error "--trunk must be at least 1 (the initial commit)"
+        exit "$ERR_USER"
+    fi
+    if ((GIT_FAKE_COMMITS_PER_BRANCH < 1)); then
+        error "--commits-per-branch must be at least 1"
+        exit "$ERR_USER"
+    fi
+    if [[ -n $GIT_FAKE_SEED ]] && ! is_uint "$GIT_FAKE_SEED"; then
+        error "--seed must be a non-negative integer (got: '$GIT_FAKE_SEED')"
+        exit "$ERR_USER"
+    fi
+}
+
+##  Main  #####################################################################
+
+dir_not_empty() {
+    local dir=$1
+    [[ -d $dir ]] || return 1
+    [[ -n $(find "$dir" -mindepth 1 -maxdepth 1 -print -quit 2> /dev/null) ]]
+}
+
+main() {
+    parse_args "$@"
+
+    : "${GIT_FAKE_PRESET:=simple}"
+    local preset_fn="preset_${GIT_FAKE_PRESET//-/_}"
+    if ! declare -F "$preset_fn" > /dev/null; then
+        error "Unknown preset: $GIT_FAKE_PRESET"
+        echolor "Available presets:" gray >&2
+        list_presets >&2
+        exit "$ERR_USER"
+    fi
+    "$preset_fn"
+    apply_baseline_defaults
+    validate_args
+
+    # Resolve the clock before touching the filesystem: a typo'd date should not
+    # cost the user an --force'd directory.
+    GIT_FAKE_NOW=$(date -d "$GIT_FAKE_START" +%s 2> /dev/null) || {
+        error "Invalid --start-date: '$GIT_FAKE_START'"
+        exit "$ERR_USER"
+    }
+
+    # The target IS the working copy; the bare remotes live inside it, hidden.
+    if dir_not_empty "$GIT_FAKE_TARGET"; then
+        if [[ $GIT_FAKE_FORCE -ne 1 ]]; then
+            error "Target '$GIT_FAKE_TARGET' exists and is not empty (use --force to overwrite)"
+            exit "$ERR_USER"
+        fi
+        rm -rf -- "$GIT_FAKE_TARGET" || exit "$ERR_USER"
+    fi
+
+    mkdir -p -- "$GIT_FAKE_TARGET" || exit "$ERR_USER"
+    # Remember where we came from: --rm must not delete the cwd out from under us.
+    local start_dir
+    start_dir=$(pwd)
+    cd -- "$GIT_FAKE_TARGET" || exit "$ERR_USER"
+
+    # Absolutize now that we are inside: every path used after this cd must be
+    # absolute, or it would resolve against the working copy itself.
+    GIT_FAKE_REPO=$(pwd)
+    GIT_FAKE_REMOTES="$GIT_FAKE_REPO/.remotes"
+    mkdir -p -- "$GIT_FAKE_REMOTES" || exit "$ERR_USER"
+    exclude_remotes_dir
+
+    git init -q -b "$GIT_FAKE_BASE_BRANCH" || exit "$ERR_GIT"
+    configure_identity
+    seed_rng
+    add_remote origin
+    build_repo
+
+    echo
+    echolor "Demo repo ready: $GIT_FAKE_REPO" green bold
+    echo
+    git log --graph --oneline --all --decorate
+    echo
+
+    if [[ $GIT_FAKE_RM -eq 1 ]]; then
+        cd -- "$start_dir" || exit "$ERR_USER"
+        rm -rf --preserve-root -- "$GIT_FAKE_REPO" || exit "$ERR_USER"
+        echolor "Deleted $GIT_FAKE_REPO" gray
+        return
+    fi
+
+    echolor "cd $GIT_FAKE_REPO && git log --graph --oneline --all --decorate" gray
+}
+
+##  Exit codes  ###############################################################
+
+ERR_USER=9   # bad args / refusing to clobber a non-empty target
+ERR_GIT=10   # a git command failed
+
+main "$@"

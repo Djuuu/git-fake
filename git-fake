@@ -335,7 +335,8 @@ add_remote() {
 push_all_to() {
     local remote=$1 ref
     while IFS= read -r ref; do
-        git push -q "$remote" "refs/heads/$ref:refs/heads/$ref" || exit "$ERR_GIT"
+        # -u: local branches track their remote counterpart, as clones would
+        git push -q -u "$remote" "refs/heads/$ref:refs/heads/$ref" || exit "$ERR_GIT"
     done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
 }
 

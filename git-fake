@@ -28,8 +28,8 @@ GIT_FAKE_NOW=                      # virtual clock, epoch seconds
 GIT_FAKE_REPO=                     # absolute path to the working copy (== target)
 GIT_FAKE_REMOTES=                  # absolute path to <repo>/.remotes
 
-GIT_FAKE_AUTHOR_NAME="Ada Lovelace"
-GIT_FAKE_AUTHOR_EMAIL="ada@example.com"
+GIT_FAKE_AUTHOR_NAME=              # current author, set by set_author()/reset_author()
+GIT_FAKE_AUTHOR_EMAIL=
 
 declare -A GIT_FAKE_USED_NAMES=()  # branch-name uniqueness
 declare -a GIT_FAKE_EVENTS=()      # generated branch events
@@ -199,6 +199,15 @@ GIT_FAKE_BRANCH_NOUNS=(
     pagination avatars tooltips
 )
 
+# First entry is the maintainer: authors every plain trunk commit.
+# shellcheck disable=SC2034
+GIT_FAKE_AUTHORS=(
+    "Ada Lovelace|ada@example.com"
+    "Grace Hopper|grace@example.com"
+    "Alan Turing|alan@example.com"
+    "Margaret Hamilton|margaret@example.com"
+)
+
 ##  Seeded RNG  ###############################################################
 #
 # Determinism is opt-in, via --seed.
@@ -249,6 +258,22 @@ unique_branch_name() {
     REPLY=$name
 }
 
+# "Name|email" -> current author (applied per commit by git_dated())
+set_author() {
+    GIT_FAKE_AUTHOR_NAME=${1%%|*}
+    GIT_FAKE_AUTHOR_EMAIL=${1##*|}
+}
+
+pick_author() {
+    pick GIT_FAKE_AUTHORS
+    set_author "$REPLY"
+}
+
+# Back to the maintainer, who authors every plain trunk commit.
+reset_author() {
+    set_author "${GIT_FAKE_AUTHORS[0]}"
+}
+
 ##  Virtual clock  ############################################################
 
 # Between two commits: 5 minutes to 2 hours.
@@ -267,17 +292,14 @@ jump() {
 
 ##  Git helpers  ##############################################################
 
-# Identity is set once in the demo repo's .git/config, so it covers plain
-# commits AND merge commits with no per-call environment. Dates have no config
-# equivalent, hence git_dated() below.
-configure_identity() {
-    git config user.name  "$GIT_FAKE_AUTHOR_NAME"  || exit "$ERR_GIT"
-    git config user.email "$GIT_FAKE_AUTHOR_EMAIL" || exit "$ERR_GIT"
-}
-
-# Run a commit-creating git command on the virtual clock.
+# Run a commit-creating git command on the virtual clock, as the current
+# author. Identity changes per branch, so (like dates) it has no useful
+# .git/config equivalent: both ride the per-call environment, through this
+# single funnel that every commit-creating command already goes through.
 git_dated() {
     local d="@$GIT_FAKE_NOW +0000"
+    GIT_AUTHOR_NAME="$GIT_FAKE_AUTHOR_NAME" GIT_AUTHOR_EMAIL="$GIT_FAKE_AUTHOR_EMAIL" \
+    GIT_COMMITTER_NAME="$GIT_FAKE_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_FAKE_AUTHOR_EMAIL" \
     GIT_AUTHOR_DATE="$d" GIT_COMMITTER_DATE="$d" git "$@"
 }
 
@@ -348,6 +370,7 @@ branch_off() {
 
 do_merged_branch() {
     local size=$1 name
+    pick_author  # one author for the whole branch, merge commit included
     unique_branch_name
     name=$REPLY
 
@@ -366,14 +389,19 @@ do_merged_branch() {
     # Nothing to delete on the remote: push_all_to runs at the end, and the ref
     # is gone by then, so it is never published in the first place.
     git branch -q -d "$name" || exit "$ERR_GIT"
+
+    reset_author
 }
 
 do_active_branch() {
     local size=$1 name
+    pick_author
     unique_branch_name
     name=$REPLY
 
     branch_off "$name" "$size"
+
+    reset_author
 }
 
 build_repo() {
@@ -588,7 +616,7 @@ main() {
     exclude_remotes_dir
 
     git init -q -b "$GIT_FAKE_BASE_BRANCH" || exit "$ERR_GIT"
-    configure_identity
+    reset_author
     seed_rng
     add_remote origin
     build_repo

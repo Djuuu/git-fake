@@ -384,16 +384,28 @@ build_repo() {
     build_events
 
     local trunk_left=$((GIT_FAKE_TRUNK - 1))
-    local count=${#GIT_FAKE_EVENTS[@]}
-    local gap=0
-    ((count > 0)) && gap=$((trunk_left / (count + 1)))
+    local seams=${#GIT_FAKE_EVENTS[@]}
 
-    local event i size
+    # A few plain commits (~1 per 5 seams, at most 1 per seam) are kept back
+    # to scatter between branches; the bulk lands up front, so the top of the
+    # graph stays dominated by branch and merge activity.
+    local scatter=$((seams / 5))
+    ((scatter > trunk_left)) && scatter=$trunk_left
+
+    local i
+    for ((i = scatter; i < trunk_left; i++)); do
+        commit
+    done
+
+    local event size
     for event in "${GIT_FAKE_EVENTS[@]}"; do
-        for ((i = 0; i < gap && trunk_left > 0; i++)); do
+        # Uniform draw without replacement: fires exactly $scatter times over
+        # the remaining seams, always when they run out together.
+        if ((scatter > 0 && RANDOM % seams < scatter)); then
             commit
-            trunk_left=$((trunk_left - 1))
-        done
+            scatter=$((scatter - 1))
+        fi
+        seams=$((seams - 1))
 
         jump  # time passes before a new branch
         size=$((1 + RANDOM % GIT_FAKE_COMMITS_PER_BRANCH))
@@ -403,11 +415,6 @@ build_repo() {
         else
             do_active_branch "$size"
         fi
-    done
-
-    while ((trunk_left > 0)); do
-        commit
-        trunk_left=$((trunk_left - 1))
     done
 
     push_all_to origin

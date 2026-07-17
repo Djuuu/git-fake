@@ -497,6 +497,32 @@ list_presets() {
     done
 }
 
+##  Config summary  ##########################################################
+
+# One resolved knob per line: label, value, and the option that sets it.
+config_row() {
+    local label=$1 value=$2 opt=$3
+    if [[ -n $opt ]]; then
+        printf '  %-19s%-21s%s\n' "$label" "$value" "$(colorize "($opt)" gray)"
+    else
+        printf '  %-19s%s\n' "$label" "$value"
+    fi
+}
+
+print_config() {
+    echolor "Building demo repository" bold
+    config_row "preset"             "$GIT_FAKE_PRESET"                 "-p, --preset"
+    config_row "target"             "$GIT_FAKE_TARGET"                 ""
+    config_row "base branch"        "$GIT_FAKE_BASE_BRANCH"            "--base-branch"
+    config_row "trunk commits"      "$GIT_FAKE_TRUNK"                  "--trunk"
+    config_row "merged branches"    "$GIT_FAKE_MERGED"                 "--merged"
+    config_row "active branches"    "$GIT_FAKE_BRANCHES"               "-b, --branches"
+    config_row "commits per branch" "1-$GIT_FAKE_COMMITS_PER_BRANCH"   "-c, --commits-per-branch"
+    config_row "seed"               "${GIT_FAKE_SEED:-random}"         "-s, --seed"
+    config_row "start date"         "$GIT_FAKE_START"                  "--start-date"
+    echo
+}
+
 ##  Arguments  ################################################################
 
 is_uint() {
@@ -609,6 +635,8 @@ main() {
         exit "$ERR_USER"
     }
 
+    print_config
+
     # The target IS the working copy; the bare remotes live inside it, hidden.
     if dir_not_empty "$GIT_FAKE_TARGET"; then
         if [[ $GIT_FAKE_FORCE -ne 1 ]]; then
@@ -637,7 +665,6 @@ main() {
     add_remote origin
     build_repo
 
-    echo
     echolor "Demo repo ready: $GIT_FAKE_REPO" green bold
     echo
     git log --graph --oneline --all --decorate

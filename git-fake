@@ -32,7 +32,7 @@ GIT_FAKE_AUTHOR_NAME=              # current author, set by set_author()/reset_a
 GIT_FAKE_AUTHOR_EMAIL=
 
 declare -A GIT_FAKE_USED_NAMES=()  # branch-name uniqueness
-declare -a GIT_FAKE_EVENTS=()      # generated branch events
+declare -a GIT_FAKE_MAIN_CHAIN=()  # trunk's first-parent chain, oldest first
 
 ##  Presentation  #############################################################
 
@@ -342,27 +342,32 @@ push_all_to() {
 
 ##  Generation engine  ########################################################
 
-# Fill GIT_FAKE_EVENTS with a seeded interleave of "merge" and "active" events.
-build_events() {
-    GIT_FAKE_EVENTS=()
+# Recent-weighted point on the trunk's first-parent chain: most active
+# branches are recent work, with the odd long-abandoned one further down.
+#   30% fork at the tip, 30% in 75-100%, 25% in 50-75%, 15% below 50%.
+pick_fork_point() {
+    local last=$((${#GIT_FAKE_MAIN_CHAIN[@]} - 1))
+    local r=$((RANDOM % 100)) pct
 
-    local i j tmp
-    for ((i = 0; i < GIT_FAKE_MERGED; i++));   do GIT_FAKE_EVENTS+=(merge);  done
-    for ((i = 0; i < GIT_FAKE_BRANCHES; i++)); do GIT_FAKE_EVENTS+=(active); done
+    if ((r < 30)); then
+        REPLY=${GIT_FAKE_MAIN_CHAIN[last]}
+        return
+    elif ((r < 60)); then
+        pct=$((75 + RANDOM % 25))
+    elif ((r < 85)); then
+        pct=$((50 + RANDOM % 25))
+    else
+        pct=$((RANDOM % 50))
+    fi
 
-    # Fisher-Yates, in-shell (see the $RANDOM note above)
-    for ((i = ${#GIT_FAKE_EVENTS[@]} - 1; i > 0; i--)); do
-        j=$((RANDOM % (i + 1)))
-        tmp=${GIT_FAKE_EVENTS[i]}
-        GIT_FAKE_EVENTS[i]=${GIT_FAKE_EVENTS[j]}
-        GIT_FAKE_EVENTS[j]=$tmp
-    done
+    # Integer math; last=0 degenerates safely to the initial commit.
+    REPLY=${GIT_FAKE_MAIN_CHAIN[pct * last / 100]}
 }
 
-# Fork from the current trunk tip, commit, come back to the trunk.
+# Fork from $3 (default: current trunk tip), commit, come back to the trunk.
 branch_off() {
-    local name=$1 size=$2 i
-    git switch -q -c "$name" || exit "$ERR_GIT"
+    local name=$1 size=$2 start=${3:-HEAD} i
+    git switch -q -c "$name" "$start" || exit "$ERR_GIT"
     for ((i = 0; i < size; i++)); do
         commit
     done
@@ -395,12 +400,19 @@ do_merged_branch() {
 }
 
 do_active_branch() {
-    local size=$1 name
+    local size=$1 name start
     pick_author
     unique_branch_name
     name=$REPLY
 
-    branch_off "$name" "$size"
+    pick_fork_point
+    start=$REPLY
+    # Rewind the clock to the fork's date: an old fork gets old commit dates
+    # (abandoned look), a tip fork runs past the trunk's tip.
+    GIT_FAKE_NOW=$(git log -1 --format=%ct "$start") || exit "$ERR_GIT"
+    jump  # time passes before the branch starts
+
+    branch_off "$name" "$size" "$start"
 
     reset_author
 }
@@ -410,24 +422,23 @@ build_repo() {
     # it. No 'switch -c': the branch already exists and that would error.
     commit "chore: initial commit"
 
-    build_events
+    # Phase 1: build the trunk completely (plain commits + merged branches).
 
     local trunk_left=$((GIT_FAKE_TRUNK - 1))
-    local seams=${#GIT_FAKE_EVENTS[@]}
+    local seams=$GIT_FAKE_MERGED
 
     # A few plain commits (~1 per 5 seams, at most 1 per seam) are kept back
-    # to scatter between branches; the bulk lands up front, so the top of the
+    # to scatter between merges; the bulk lands up front, so the top of the
     # graph stays dominated by branch and merge activity.
     local scatter=$((seams / 5))
     ((scatter > trunk_left)) && scatter=$trunk_left
 
-    local i
+    local i size
     for ((i = scatter; i < trunk_left; i++)); do
         commit
     done
 
-    local event size
-    for event in "${GIT_FAKE_EVENTS[@]}"; do
+    for ((i = 0; i < GIT_FAKE_MERGED; i++)); do
         # Uniform draw without replacement: fires exactly $scatter times over
         # the remaining seams, always when they run out together.
         if ((scatter > 0 && RANDOM % seams < scatter)); then
@@ -438,12 +449,16 @@ build_repo() {
 
         jump  # time passes before a new branch
         size=$((1 + RANDOM % GIT_FAKE_COMMITS_PER_BRANCH))
+        do_merged_branch "$size"
+    done
 
-        if [[ $event == merge ]]; then
-            do_merged_branch "$size"
-        else
-            do_active_branch "$size"
-        fi
+    # Phase 2: active branches fork from the finished chain, weighted toward
+    # its top (see pick_fork_point). No RANDOM in the subshell: safe mapfile.
+    mapfile -t GIT_FAKE_MAIN_CHAIN < <(git rev-list --first-parent --reverse "$GIT_FAKE_BASE_BRANCH")
+
+    for ((i = 0; i < GIT_FAKE_BRANCHES; i++)); do
+        size=$((1 + RANDOM % GIT_FAKE_COMMITS_PER_BRANCH))
+        do_active_branch "$size"
     done
 
     push_all_to origin

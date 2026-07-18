@@ -252,11 +252,12 @@ ALL-CAPS `GIT_FAKE_*` globals;
 manual `while [[ $# -gt 0 ]]; do case $1 in … esac` argument parsing;
 a `usage()` man-page heredoc built with `cat << EOF` and real escape characters
 (not `printf`, avoiding `%`-in-format hazards);
-`colorize()`/`echolor()` gated by `has_colors()` and `GIT_FAKE_NO_COLORS`;
 named exit codes at the bottom of the file.
 
 `echolor "msg" style...` takes the message first and styles after;
 `error()` is `echolor "$1" red >&2`.
+Color follows the usual conventions — enabled only when stdout is a terminal,
+with `NO_COLOR` and `FORCE_COLOR` honored.
 
 shellcheck pragmas are needed in two places:
 `SC2034` per pool (each is reached by name through `pick()`'s nameref, which shellcheck cannot follow)

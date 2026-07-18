@@ -22,8 +22,6 @@ GIT_FAKE_START=""                  # --start-date
 GIT_FAKE_FORCE=0                   # -f|--force
 GIT_FAKE_RM=0                      # --rm
 
-GIT_FAKE_NO_COLORS="${GIT_FAKE_NO_COLORS:-0}"
-
 GIT_FAKE_NOW=                      # virtual clock, epoch seconds
 GIT_FAKE_REPO=                     # absolute path to the working copy (== target)
 GIT_FAKE_REMOTES=                  # absolute path to <repo>/.remotes
@@ -36,14 +34,14 @@ declare -a GIT_FAKE_MAIN_CHAIN=()  # trunk's first-parent chain, oldest first
 
 ##  Presentation  #############################################################
 
-has_terminal_colors() {
+has_colors() {
+    [[ -n ${FORCE_COLOR:-} ]] && return 0
+    [[ -n ${NO_COLOR:-} ]]    && return 1
+    [[ -t 1 ]]                || return 1
+
     [[ -n ${TERM:-} && ${TERM} != dumb ]] \
         && command -v tput > /dev/null 2>&1 \
         && [[ $(tput -T"$TERM" colors 2> /dev/null || echo 0) -ge 8 ]]
-}
-
-has_colors() {
-    [[ $GIT_FAKE_NO_COLORS != 1 ]] && has_terminal_colors
 }
 
 # shellcheck disable=SC2034  # style vars are reached through ${!style}
@@ -141,10 +139,6 @@ ${b}OPTIONS${r}
 
     ${b}-h${r}, ${b}--usage${r}
         Show this help and exit.
-
-${b}ENVIRONMENT${r}
-    ${b}GIT_FAKE_NO_COLORS${r}
-        Set to 1 to disable colored output.
 
 ${b}EXAMPLES${r}
     git-fake

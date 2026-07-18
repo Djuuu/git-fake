@@ -262,6 +262,13 @@ seed_rng() {
 
 pick() {
     local -n _pool=$1
+    # A missing pool would otherwise divide by zero, unwinding several frames
+    # and surfacing much later as a confusing git error. Only reachable through
+    # a pool named but never declared -- a bug here, never user input.
+    ((${#_pool[@]})) || {
+        error "internal: pool '$1' is empty or missing"
+        exit "$ERR_INTERNAL"
+    }
     REPLY=${_pool[$((RANDOM % ${#_pool[@]}))]}
 }
 
@@ -724,7 +731,8 @@ main() {
 
 ##  Exit codes  ###############################################################
 
-ERR_USER=9   # bad args / refusing to clobber a non-empty target
-ERR_GIT=10   # a git command failed
+ERR_USER=9      # bad args / refusing to clobber a non-empty target
+ERR_GIT=10      # a git command failed
+ERR_INTERNAL=11 # a bug in this script, not something the user did
 
 main "$@"

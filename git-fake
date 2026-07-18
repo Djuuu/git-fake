@@ -685,34 +685,26 @@ require_value() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
-            -p | --preset)
-                require_value "$@"; GIT_FAKE_PRESET=$2; shift 2 ;;
-            --base-branch)
-                require_value "$@"; GIT_FAKE_BASE_BRANCH=$2; shift 2 ;;
-            --trunk)
-                require_value "$@"; GIT_FAKE_TRUNK=$2; shift 2 ;;
-            --merged)
-                require_value "$@"; GIT_FAKE_MERGED=$2; shift 2 ;;
-            -b | --branches)
-                require_value "$@"; GIT_FAKE_BRANCHES=$2; shift 2 ;;
-            -c | --commits-per-branch)
-                require_value "$@"; GIT_FAKE_COMMITS_PER_BRANCH=$2; shift 2 ;;
-            -s | --seed)
-                require_value "$@"; GIT_FAKE_SEED=$2; shift 2 ;;
-            --start-date)
-                require_value "$@"; GIT_FAKE_START=$2; shift 2 ;;
-            -f | --force)
-                GIT_FAKE_FORCE=1; shift ;;
-            --rm)
-                GIT_FAKE_RM=1; shift ;;
-            --list-presets)
-                list_presets; exit 0 ;;
-            -h | --usage | --help)
-                usage; exit 0 ;;
+            -p | --preset)              require_value "$@"; GIT_FAKE_PRESET=$2;              shift 2 ;;
+            --base-branch)              require_value "$@"; GIT_FAKE_BASE_BRANCH=$2;         shift 2 ;;
+            --trunk)                    require_value "$@"; GIT_FAKE_TRUNK=$2;               shift 2 ;;
+            --merged)                   require_value "$@"; GIT_FAKE_MERGED=$2;              shift 2 ;;
+            -b | --branches)            require_value "$@"; GIT_FAKE_BRANCHES=$2;            shift 2 ;;
+            -c | --commits-per-branch)  require_value "$@"; GIT_FAKE_COMMITS_PER_BRANCH=$2;  shift 2 ;;
+            -s | --seed)                require_value "$@"; GIT_FAKE_SEED=$2;                shift 2 ;;
+            --start-date)               require_value "$@"; GIT_FAKE_START=$2;               shift 2 ;;
+
+            -f | --force)  GIT_FAKE_FORCE=1;  shift ;;
+            --rm)          GIT_FAKE_RM=1;     shift ;;
+
+            --list-presets)         list_presets;  exit 0 ;;
+            -h | --usage | --help)  usage;         exit 0 ;;
+
             -*)
                 error "Unknown option: $1"
                 exit "$ERR_USER"
                 ;;
+
             *)
                 if [[ -n $GIT_FAKE_TARGET ]]; then
                     error "Unexpected argument: $1"

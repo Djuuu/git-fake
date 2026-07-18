@@ -189,14 +189,47 @@ GIT_FAKE_SUBJECTS=(
     "make it work, make it right, make it 2am"
 )
 
+# Every kind needs a matching GIT_FAKE_VERBS_<KIND> pool below.
 # shellcheck disable=SC2034
 GIT_FAKE_BRANCH_KINDS=(feature fix chore refactor hotfix)
+
+# One verb pool per kind: the drawn kind names its own pool, so no lookup table.
+# No verb repeats its own kind -- 'fix/fix-parser' stutters.
+# shellcheck disable=SC2034
+GIT_FAKE_VERBS_FEATURE=(
+    add wire introduce support expose ship
+    enable allow surface extend implement prototype
+)
+# shellcheck disable=SC2034
+GIT_FAKE_VERBS_FIX=(handle guard correct prevent unbreak)
+# shellcheck disable=SC2034
+GIT_FAKE_VERBS_CHORE=(bump tidy drop prune update pin)
+# shellcheck disable=SC2034
+GIT_FAKE_VERBS_REFACTOR=(
+    extract inline simplify split rename untangle
+    consolidate decouple flatten normalize collapse unify
+)
+# shellcheck disable=SC2034
+GIT_FAKE_VERBS_HOTFIX=(patch revert restore unblock mitigate)
 
 # shellcheck disable=SC2034
 GIT_FAKE_BRANCH_NOUNS=(
     login parser cache search export import auth billing dashboard
     onboarding notifications retry-logic dark-mode rate-limit webhooks
     pagination avatars tooltips
+)
+
+# Optional trailing qualifier. No tail repeats a verb or a noun: 'guard' and
+# 'retries' are absent, as they would clash with the verb and with retry-logic.
+# shellcheck disable=SC2034
+GIT_FAKE_BRANCH_TAILS=(
+    toggle handler flow state config fallback timeout
+    edge-cases layout errors tests cleanup defaults ordering
+    validation schema migration rollback redirect headers payload
+    encoding casing empty-state loading-state race-condition
+    memory-leak regression warnings duplication dead-code
+    docs deps fixtures coverage permissions quota session
+    shortcuts placeholders overflow alignment spacing
 )
 
 # First entry is the maintainer: authors every plain trunk commit.
@@ -242,15 +275,24 @@ random_message() {
 }
 
 unique_branch_name() {
-    local kind noun name n=2
+    local kind verb noun base name n=2
     pick GIT_FAKE_BRANCH_KINDS
     kind=$REPLY
+    pick "GIT_FAKE_VERBS_${kind^^}"
+    verb=$REPLY
     pick GIT_FAKE_BRANCH_NOUNS
     noun=$REPLY
 
-    name="$kind/$noun"
+    base="$kind/$verb-$noun"
+    # Roughly half take a trailing qualifier, so lengths vary like real names.
+    if ((RANDOM % 2)); then
+        pick GIT_FAKE_BRANCH_TAILS
+        base="$base-$REPLY"
+    fi
+
+    name=$base
     while [[ -n ${GIT_FAKE_USED_NAMES[$name]:-} ]]; do
-        name="$kind/$noun-$n"
+        name="$base-$n"
         n=$((n + 1))
     done
 

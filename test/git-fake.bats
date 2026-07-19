@@ -46,6 +46,12 @@ active_branches() {
         | grep -vx main
 }
 
+# Branch names published on one remote, sorted. lstrip=3 drops
+# 'refs/remotes/<name>/' without assuming the branch name is dash-free.
+remote_branches() {
+    git -C "$1" for-each-ref --format='%(refname:lstrip=3)' "refs/remotes/$2/" | sort
+}
+
 # The trunk's first-parent chain, oldest first (index 0 = initial commit).
 trunk_chain() {
     git -C "$1" rev-list --first-parent --reverse main
@@ -105,7 +111,8 @@ assert_branch_name() {
 @test "Arguments: Presets are listed" {
     run git-fake --list-presets
     assert_success
-    assert_output "simple"
+    assert_line "simple"
+    assert_line "multi-remote"
 }
 
 @test "Arguments: Usage is shown on request" {
@@ -162,6 +169,19 @@ assert_branch_name() {
     run git-fake --start-date "the day before" "$target"
     assert_failure 9
     assert_output --partial "Invalid --start-date"
+
+    # 'read -a' drops a single trailing empty field, so 'a,' is the one that
+    # would slip through a name-by-name check.
+    local bad
+    for bad in "a,,b" "a," ",a" "bad/name" ".hidden"; do
+        run git-fake --remotes "$bad" "$target"
+        assert_failure 9
+        assert_output --partial "--remotes must be comma-separated remote names"
+    done
+
+    run git-fake --remotes origin,origin "$target"
+    assert_failure 9
+    assert_output --partial "duplicate remote name 'origin'"
 
     # The point of all of the above: none of it reached the filesystem.
     assert [ ! -e "$target" ]
@@ -317,6 +337,58 @@ assert_branch_name() {
     done < <(printf 'main\n'; active_branches "$FIXTURE")
 }
 
+@test "Topology: The first remote is complete, the others hold a subset of it" {
+    local repo="${BATS_TEST_TMPDIR}/multi"
+    git-fake --seed 21 --trunk 6 --merged 2 --branches 6 \
+        --remotes origin,upstream,fork "$repo" > /dev/null
+
+    local surviving
+    surviving=$( { printf 'main\n'; active_branches "$repo"; } | sort)
+
+    assert_equal "$(remote_branches "$repo" origin)" "$surviving"
+
+    # Tracking stays on the first remote whatever the others received.
+    local branch
+    while IFS= read -r branch; do
+        assert_equal \
+            "$(git -C "$repo" for-each-ref --format='%(upstream:short)' "refs/heads/$branch")" \
+            "origin/$branch"
+    done <<< "$surviving"
+
+    # Whatever a remote published -- the first one included -- must be a branch
+    # the working copy really has, at the very same commit, and must include the
+    # trunk: a remote without it is not a fork of anything.
+    local remote published
+    for remote in origin upstream fork; do
+        published=$(remote_branches "$repo" "$remote")
+
+        run grep -Fxq main <<< "$published"
+        assert_success
+
+        while IFS= read -r branch; do
+            run grep -Fxq "$branch" <<< "$surviving"
+            assert_success
+
+            assert_equal \
+                "$(git -C "$repo" rev-parse "$branch")" \
+                "$(git -C "$repo" rev-parse "$remote/$branch")"
+        done <<< "$published"
+    done
+}
+
+@test "Topology: The same seed reproduces the same split" {
+    local remote
+    for remote in f g; do
+        git-fake --seed 21 --trunk 6 --merged 2 --branches 6 \
+            --remotes origin,upstream,fork "${BATS_TEST_TMPDIR}/$remote" > /dev/null
+    done
+
+    for remote in origin upstream fork; do
+        assert_equal "$(remote_branches "${BATS_TEST_TMPDIR}/f" "$remote")" \
+            "$(remote_branches "${BATS_TEST_TMPDIR}/g" "$remote")"
+    done
+}
+
 @test "Topology: Active branches fork above the floor and inherit their fork point's date" {
     local branch base
     while IFS= read -r branch; do
@@ -379,7 +451,13 @@ assert_branch_name() {
 # Layout and safety
 
 @test "Layout & safety: The target holds only the working copy and its hidden remotes" {
-    run ls -A "$FIXTURE"
+    # One repo with several remotes: every layout fact below is independent of
+    # the remote count, and a single remote is just its degenerate case.
+    local repo="${BATS_TEST_TMPDIR}/layout"
+    git-fake --seed 4 --trunk 4 --merged 1 --branches 3 \
+        --remotes origin,upstream,fork "$repo" > /dev/null
+
+    run ls -A "$repo"
     assert_success
     assert_output "$(cat <<- EOF
 		.git
@@ -387,18 +465,30 @@ assert_branch_name() {
 		EOF
     )"
 
-    # No nested <target>/<target>, and the remote is reachable by absolute path.
-    assert [ ! -e "${FIXTURE}/$(basename "$FIXTURE")" ]
-    assert_regex "$(git -C "$FIXTURE" remote get-url origin)" "^${FIXTURE}/\.remotes/origin$"
-
-    run git -C "$FIXTURE" fetch origin
+    # Each --remotes entry is its own bare, reachable by absolute path.
+    run ls -A "$repo/.remotes"
     assert_success
+    assert_output "$(cat <<- EOF
+		.gitignore
+		fork
+		origin
+		upstream
+		EOF
+    )"
 
-    # The bare remotes sit inside the working copy without dirtying it.
-    run git -C "$FIXTURE" status --porcelain
+    local remote
+    for remote in origin upstream fork; do
+        assert_regex "$(git -C "$repo" remote get-url "$remote")" "^${repo}/\.remotes/$remote$"
+        run git -C "$repo" fetch "$remote"
+        assert_success
+    done
+
+    # The bares sit inside the working copy without dirtying it, and one
+    # .gitignore covers them all -- the count does not leak into the status.
+    run git -C "$repo" status --porcelain
     assert_output ""
 
-    run git -C "$FIXTURE" status --porcelain --ignored
+    run git -C "$repo" status --porcelain --ignored
     assert_output "!! .remotes/"
 }
 
@@ -462,6 +552,7 @@ complete_line() {
     assert_line "--merged"
     assert_line "--branches"
     assert_line "--commits-per-branch"
+    assert_line "--remotes"
     assert_line "--seed"
     assert_line "--start-date"
     assert_line "--force"
@@ -486,6 +577,10 @@ complete_line() {
     run complete_line --branches 3 -
     refute_line "-b"
     refute_line "--branches"
+
+    run complete_line -r origin,upstream -
+    refute_line "-r"
+    refute_line "--remotes"
 }
 
 @test "Completion: Presets are completed from the script itself" {
@@ -494,12 +589,15 @@ complete_line() {
 
     run complete_line -p si
     assert_output "simple"
+
+    run complete_line -p mu
+    assert_output "multi-remote"
 }
 
 @test "Completion: Options taking a value offer nothing" {
     local opt
     for opt in --trunk --merged --branches --commits-per-branch --seed \
-        --start-date --base-branch; do
+        --start-date --base-branch --remotes; do
         run complete_line "$opt" ''
         assert_output ""
     done

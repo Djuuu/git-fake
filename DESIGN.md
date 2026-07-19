@@ -21,7 +21,7 @@ validate_args
 resolve clock       date -d "$GIT_FAKE_START" +%s
 print_config        echo resolved knobs          <- last step before any filesystem work
 prepare target      refuse/--force, mkdir, cd, absolutize paths
-git init / seed_rng / add_remote
+git init / seed_rng / add_remote  one bare per --remotes entry
 build_repo          phase 1: trunk, phase 2: active branches, then push
 report              print the graph
 ```
@@ -68,11 +68,24 @@ Bare remotes live inside it:
 ```
 <target-dir>                  the working repository
 <target-dir>/.remotes         bare remotes; contains a `*` .gitignore
-<target-dir>/.remotes/origin  the bare remote
+<target-dir>/.remotes/<name>  one bare per --remotes entry
 ```
 
-A single `origin` holds every surviving branch, pushed with `-u` so local branches track
-their remote counterpart the way a clone's would.
+`--remotes` takes a comma-separated list and defaults to a lone `origin`.
+The **first** remote is complete: `push_all_to` sends every surviving branch,
+with `-u`, so local branches track their counterpart the way a clone's would.
+Each **subsequent** remote gets the trunk plus a coin-flipped subset of the active branches
+(`push_subset_to`), and no `-u` — a fork's shape, with tracking still pointing at the first remote.
+
+`push_subset_to` reads `GIT_FAKE_ACTIVE_BRANCHES`, appended to by `do_active_branch`,
+rather than re-deriving the set from the refs.
+Merged branches are deleted during phase 1, so they never enter the list and cannot be published —
+the same invariant the push-last ordering already guaranteed.
+
+> [!NOTE]  
+> Remote names are validated against a charset narrower than git's own (`[A-Za-z0-9][A-Za-z0-9._-]*`):
+> each one is also a directory under `.remotes/`.
+> The list is matched as a whole rather than name by name, because `read -a` silently drops a single trailing empty field — `origin,` would otherwise pass as `origin`.
 
 `exclude_remotes_dir()` writes a `.gitignore` containing `*` **inside** `.remotes/`.
 It ignores every entry there, itself included.

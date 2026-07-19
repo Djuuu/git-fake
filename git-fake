@@ -17,6 +17,7 @@ GIT_FAKE_TRUNK=""                  # --trunk
 GIT_FAKE_MERGED=""                 # --merged
 GIT_FAKE_BRANCHES=""               # -b|--branches
 GIT_FAKE_COMMITS_PER_BRANCH=""     # -c|--commits-per-branch
+GIT_FAKE_REMOTES=""                # -r|--remotes; comma-separated names
 GIT_FAKE_SEED=""                   # -s|--seed; empty = non-deterministic
 GIT_FAKE_START=""                  # --start-date
 GIT_FAKE_FORCE=0                   # -f|--force
@@ -24,13 +25,15 @@ GIT_FAKE_RM=0                      # --rm
 
 GIT_FAKE_NOW=                      # virtual clock, epoch seconds
 GIT_FAKE_REPO=                     # absolute path to the working copy (== target)
-GIT_FAKE_REMOTES=                  # absolute path to <repo>/.remotes
+GIT_FAKE_REMOTES_DIR=              # absolute path to <repo>/.remotes
 
 GIT_FAKE_AUTHOR_NAME=              # current author, set by set_author()/reset_author()
 GIT_FAKE_AUTHOR_EMAIL=
 
-declare -A GIT_FAKE_USED_NAMES=()  # branch-name uniqueness
-declare -a GIT_FAKE_MAIN_CHAIN=()  # trunk's first-parent chain, oldest first
+declare -A GIT_FAKE_USED_NAMES=()      # branch-name uniqueness
+declare -a GIT_FAKE_MAIN_CHAIN=()      # trunk's first-parent chain, oldest first
+declare -a GIT_FAKE_REMOTE_LIST=()     # $GIT_FAKE_REMOTES split, filled by validate_args
+declare -a GIT_FAKE_ACTIVE_BRANCHES=() # surviving branches, in creation order
 
 ##  Presentation  #############################################################
 
@@ -87,12 +90,13 @@ ${b}SYNOPSIS${r}
 ${b}DESCRIPTION${r}
     Generates a disposable Git repository with humorous conventional-commit
     messages, a configurable branch/merge topology and realistic commit dates.
-    All branches are pushed to a local bare remote named 'origin'.
+    All branches are pushed to a local bare remote named 'origin', or to the
+    remotes named by --remotes.
 
     ${u}target-dir${r} defaults to ./git-fake-demo and IS the working repository:
         <target-dir>            the working repository
         <target-dir>/.remotes   bare remotes; self-ignoring, so status stays clean
-        <target-dir>/.remotes/origin
+        <target-dir>/.remotes/<name>
 
     Naming ${u}target-dir${r} after your subject makes for a better demo, since its
     basename is what a tool under demonstration will display.
@@ -118,6 +122,11 @@ ${b}OPTIONS${r}
 
     ${b}-c${r}, ${b}--commits-per-branch${r} ${u}K${r}
         Maximum commits per branch; each branch gets 1..K (default: 3).
+
+    ${b}-r${r}, ${b}--remotes${r} ${u}NAME,...${r}
+        Bare remotes to create, comma-separated (default: origin). The first
+        one holds every branch and is what local branches track; each of the
+        others gets the trunk plus a random subset of the active branches.
 
     ${b}-s${r}, ${b}--seed${r} ${u}N${r}
         Seed the RNG. The same seed reproduces the same topology, branch
@@ -145,6 +154,7 @@ ${b}EXAMPLES${r}
     git-fake --seed 42 /tmp/demo
     git-fake --trunk 8 --merged 3 --branches 4 -c 5 /tmp/demo --force
     git-fake --trunk 12 --merged 3 --rm /tmp/scratch
+    git-fake --remotes origin,upstream,fork /tmp/demo
 EOF
 }
 
@@ -461,15 +471,15 @@ commit() {
 # clean, and the rule sits next to what it describes rather than off in
 # .git/info/exclude.
 exclude_remotes_dir() {
-    printf '*\n' > "$GIT_FAKE_REMOTES/.gitignore" || exit "$ERR_USER"
+    printf '*\n' > "$GIT_FAKE_REMOTES_DIR/.gitignore" || exit "$ERR_USER"
 }
 
 add_remote() {
     local name=$1
-    # $GIT_FAKE_REMOTES is absolute: we have already cd'd into the working copy,
-    # and a relative path would re-resolve against it.
-    git init -q --bare -b "$GIT_FAKE_BASE_BRANCH" "$GIT_FAKE_REMOTES/$name" || exit "$ERR_GIT"
-    git remote add "$name" "$GIT_FAKE_REMOTES/$name" || exit "$ERR_GIT"
+    # $GIT_FAKE_REMOTES_DIR is absolute: we have already cd'd into the working
+    # copy, and a relative path would re-resolve against it.
+    git init -q --bare -b "$GIT_FAKE_BASE_BRANCH" "$GIT_FAKE_REMOTES_DIR/$name" || exit "$ERR_GIT"
+    git remote add "$name" "$GIT_FAKE_REMOTES_DIR/$name" || exit "$ERR_GIT"
 }
 
 push_all_to() {
@@ -478,6 +488,21 @@ push_all_to() {
         # -u: local branches track their remote counterpart, as clones would
         git push -q -u "$remote" "refs/heads/$ref:refs/heads/$ref" || exit "$ERR_GIT"
     done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
+}
+
+# Secondary remotes hold the trunk plus a coin-flipped subset of the active
+# branches -- the shape of a fork, or of a team that only publishes some of its
+# work. Never -u: upstream belongs to the first remote, as a clone's would.
+# Landing nothing but the trunk is a legitimate outcome, not a bug.
+push_subset_to() {
+    local remote=$1 ref
+    git push -q "$remote" \
+        "refs/heads/$GIT_FAKE_BASE_BRANCH:refs/heads/$GIT_FAKE_BASE_BRANCH" || exit "$ERR_GIT"
+
+    for ref in "${GIT_FAKE_ACTIVE_BRANCHES[@]}"; do
+        ((RANDOM % 2)) || continue
+        git push -q "$remote" "refs/heads/$ref:refs/heads/$ref" || exit "$ERR_GIT"
+    done
 }
 
 ##  Generation engine  ########################################################
@@ -571,6 +596,9 @@ do_active_branch() {
     jump  # time passes before the branch starts
 
     branch_off "$name" "$size" "$start"
+    # Recorded for the remote split: these are exactly the branches that survive
+    # to push time, merged ones having been deleted along the way.
+    GIT_FAKE_ACTIVE_BRANCHES+=("$name")
 
     reset_author
 }
@@ -619,7 +647,13 @@ build_repo() {
         do_active_branch "$size"
     done
 
-    push_all_to origin
+    # The first remote is complete; the rest get a subset.
+    local remote
+    push_all_to "${GIT_FAKE_REMOTE_LIST[0]}"
+    for remote in "${GIT_FAKE_REMOTE_LIST[@]:1}"; do
+        push_subset_to "$remote"
+    done
+
     git switch -q "$GIT_FAKE_BASE_BRANCH" || exit "$ERR_GIT"
 }
 
@@ -637,12 +671,24 @@ preset_simple() {
     : "${GIT_FAKE_COMMITS_PER_BRANCH:=3}"
 }
 
+# Enough active branches for the subsets to differ visibly from one another;
+# with two, every remote tends to end up holding the same thing.
+preset_multi_remote() {
+    : "${GIT_FAKE_REMOTES:=origin,upstream,fork}"
+    : "${GIT_FAKE_BASE_BRANCH:=main}"
+    : "${GIT_FAKE_TRUNK:=8}"
+    : "${GIT_FAKE_MERGED:=3}"
+    : "${GIT_FAKE_BRANCHES:=5}"
+    : "${GIT_FAKE_COMMITS_PER_BRANCH:=3}"
+}
+
 apply_baseline_defaults() {
     : "${GIT_FAKE_BASE_BRANCH:=main}"
     : "${GIT_FAKE_TRUNK:=5}"
     : "${GIT_FAKE_MERGED:=2}"
     : "${GIT_FAKE_BRANCHES:=2}"
     : "${GIT_FAKE_COMMITS_PER_BRANCH:=3}"
+    : "${GIT_FAKE_REMOTES:=origin}"
     : "${GIT_FAKE_START:=2025-01-06 09:00:00}"
     : "${GIT_FAKE_TARGET:=./git-fake-demo}"
 }
@@ -676,6 +722,7 @@ print_config() {
     config_row "merged branches"    "$GIT_FAKE_MERGED"                 "--merged"
     config_row "active branches"    "$GIT_FAKE_BRANCHES"               "-b, --branches"
     config_row "commits per branch" "1-$GIT_FAKE_COMMITS_PER_BRANCH"   "-c, --commits-per-branch"
+    config_row "remotes"            "$GIT_FAKE_REMOTES"                "-r, --remotes"
     config_row "seed"               "${GIT_FAKE_SEED:-random}"         "-s, --seed"
     config_row "start date"         "$GIT_FAKE_START"                  "--start-date"
     echo
@@ -703,6 +750,7 @@ parse_args() {
             --merged)                   require_value "$@"; GIT_FAKE_MERGED=$2;              shift 2 ;;
             -b | --branches)            require_value "$@"; GIT_FAKE_BRANCHES=$2;            shift 2 ;;
             -c | --commits-per-branch)  require_value "$@"; GIT_FAKE_COMMITS_PER_BRANCH=$2;  shift 2 ;;
+            -r | --remotes)             require_value "$@"; GIT_FAKE_REMOTES=$2;             shift 2 ;;
             -s | --seed)                require_value "$@"; GIT_FAKE_SEED=$2;                shift 2 ;;
             --start-date)               require_value "$@"; GIT_FAKE_START=$2;               shift 2 ;;
 
@@ -753,6 +801,31 @@ validate_args() {
         error "--seed must be a non-negative integer (got: '$GIT_FAKE_SEED')"
         exit "$ERR_USER"
     fi
+
+    validate_remotes
+}
+
+# Each name becomes both a git remote and a directory under .remotes/, so the
+# charset is deliberately narrower than git's own: no slashes, no leading dot.
+# The whole list is matched in one go rather than name by name: 'read -a' drops
+# a single trailing empty field, so 'a,' would otherwise slip through as 'a'.
+validate_remotes() {
+    local name='[A-Za-z0-9][A-Za-z0-9._-]*'
+    if [[ ! $GIT_FAKE_REMOTES =~ ^$name(,$name)*$ ]]; then
+        error "--remotes must be comma-separated remote names (got: '$GIT_FAKE_REMOTES')"
+        exit "$ERR_USER"
+    fi
+
+    IFS=, read -ra GIT_FAKE_REMOTE_LIST <<< "$GIT_FAKE_REMOTES"
+
+    local -A seen=()
+    for name in "${GIT_FAKE_REMOTE_LIST[@]}"; do
+        if [[ -n ${seen[$name]:-} ]]; then
+            error "--remotes: duplicate remote name '$name'"
+            exit "$ERR_USER"
+        fi
+        seen[$name]=1
+    done
 }
 
 ##  Main  #####################################################################
@@ -805,14 +878,17 @@ main() {
     # Absolutize now that we are inside: every path used after this cd must be
     # absolute, or it would resolve against the working copy itself.
     GIT_FAKE_REPO=$(pwd)
-    GIT_FAKE_REMOTES="$GIT_FAKE_REPO/.remotes"
-    mkdir -p -- "$GIT_FAKE_REMOTES" || exit "$ERR_USER"
+    GIT_FAKE_REMOTES_DIR="$GIT_FAKE_REPO/.remotes"
+    mkdir -p -- "$GIT_FAKE_REMOTES_DIR" || exit "$ERR_USER"
     exclude_remotes_dir
 
     git init -q -b "$GIT_FAKE_BASE_BRANCH" || exit "$ERR_GIT"
     reset_author
     seed_rng
-    add_remote origin
+    local remote
+    for remote in "${GIT_FAKE_REMOTE_LIST[@]}"; do
+        add_remote "$remote"
+    done
     build_repo
 
     echolor "Demo repo ready: $GIT_FAKE_REPO" green bold

@@ -52,6 +52,46 @@ remote_branches() {
     git -C "$1" for-each-ref --format='%(refname:lstrip=3)' "refs/remotes/$2/" | sort
 }
 
+# Every invariant a --diverge run has to satisfy, whatever the draw:
+# gaps stay within $2, only one side of each ever moves, tracking survives,
+# and no branch is pushed or rewound off its own history.
+assert_diverge_bounds() {
+    local repo=$1 max=$2 branch ahead behind side trunk_all
+
+    # Commits the trunk owns, both sides of its own gap included. An active
+    # branch is unmerged by definition, so none of its commits can appear
+    # here -- unless a gap moved it clean off its own history and onto one.
+    trunk_all=$(git -C "$repo" rev-list main origin/main)
+
+    while IFS= read -r branch; do
+        assert_equal \
+            "$(git -C "$repo" for-each-ref --format='%(upstream:short)' "refs/heads/$branch")" \
+            "origin/$branch"
+
+        # First-parent steps, the unit --diverge is expressed in: on the trunk
+        # a gap spanning a merge carries the merged branch along with it, so a
+        # plain commit count may legitimately read higher than $max.
+        ahead=$(git -C "$repo" rev-list --count --first-parent "origin/$branch..$branch")
+        behind=$(git -C "$repo" rev-list --count --first-parent "$branch..origin/$branch")
+
+        assert [ "$ahead" -le "$max" ]
+        assert [ "$behind" -le "$max" ]
+
+        # Ahead or behind, never both: this design only ever moves one side.
+        if ((ahead && behind)); then
+            fail "$branch is both ahead ($ahead) and behind ($behind) of its upstream"
+        fi
+    done < <(printf 'main\n'; active_branches "$repo")
+
+    while IFS= read -r branch; do
+        for side in "$branch" "origin/$branch"; do
+            if grep -qxF "$(git -C "$repo" rev-parse "$side")" <<< "$trunk_all"; then
+                fail "$side sits on a trunk commit, off the branch's own history"
+            fi
+        done
+    done < <(active_branches "$repo")
+}
+
 # The trunk's first-parent chain, oldest first (index 0 = initial commit).
 trunk_chain() {
     git -C "$1" rev-list --first-parent --reverse main
@@ -161,6 +201,10 @@ assert_branch_name() {
     run git-fake --commits-per-branch 0 "$target"
     assert_failure 9
     assert_output --partial "--commits-per-branch must be at least 1"
+
+    run git-fake --diverge two "$target"
+    assert_failure 9
+    assert_output --partial "--diverge must be a non-negative integer"
 
     run git-fake --seed later "$target"
     assert_failure 9
@@ -335,6 +379,75 @@ assert_branch_name() {
             "$(git -C "$FIXTURE" for-each-ref --format='%(upstream:short)' "refs/heads/$branch")" \
             "origin/$branch"
     done < <(printf 'main\n'; active_branches "$FIXTURE")
+}
+
+@test "Topology: --diverge leaves branches ahead of or behind their upstream" {
+    # Several seeds, not one: whether the trunk itself lands ahead, behind or
+    # level steers the rest of the run, and no single draw covers all three.
+    # Nothing below asserts what any particular seed produced.
+    # Branches outnumber the trunk's gap on purpose: the invariants only bite
+    # when a branch forks inside the span the trunk itself was rewound over.
+    local seed repo
+    for seed in 1 2 3 4 5 6 7 8; do
+        repo="${BATS_TEST_TMPDIR}/diverge-$seed"
+        git-fake --seed "$seed" --trunk 6 --merged 2 --branches 6 --diverge 3 \
+            "$repo" > /dev/null
+        assert_diverge_bounds "$repo" 3
+    done
+}
+
+@test "Topology: --diverge lets every remote trail on its own" {
+    local seed repo remote branch varied=0 trunk_all
+    for seed in 1 2 3 4 5 6; do
+        repo="${BATS_TEST_TMPDIR}/lag-$seed"
+        git-fake --seed "$seed" --trunk 6 --merged 2 --branches 6 --diverge 3 \
+            --remotes origin,upstream,fork "$repo" > /dev/null
+
+        assert_diverge_bounds "$repo" 3
+        trunk_all=$(git -C "$repo" rev-list main origin/main upstream/main fork/main)
+
+        for remote in upstream fork; do
+            while IFS= read -r branch; do
+                # A secondary only ever trails: it is handed an ancestor of the
+                # local ref, never a commit reaching beyond it. Anything else
+                # would be true divergence, which nothing here creates.
+                run git -C "$repo" merge-base --is-ancestor "$remote/$branch" "$branch"
+                assert_success
+
+                assert [ "$(git -C "$repo" rev-list --count --first-parent \
+                    "$remote/$branch..$branch")" -le 3 ]
+
+                # And it lands on the branch's own work, like every other ref.
+                if [[ $branch != main ]] \
+                    && grep -qxF "$(git -C "$repo" rev-parse "$remote/$branch")" <<< "$trunk_all"
+                then
+                    fail "$remote/$branch sits on a trunk commit"
+                fi
+            done < <(remote_branches "$repo" "$remote")
+        done
+
+        # Do the secondaries ever land apart on a branch they both carry?
+        # Counted across every seed, so no single draw has to produce it.
+        while IFS= read -r branch; do
+            git -C "$repo" rev-parse -q --verify "fork/$branch" > /dev/null || continue
+            [[ $(git -C "$repo" rev-parse "upstream/$branch") \
+                != $(git -C "$repo" rev-parse "fork/$branch") ]] && varied=1
+        done < <(remote_branches "$repo" upstream)
+    done
+
+    assert [ "$varied" -eq 1 ]
+}
+
+@test "Topology: --diverge 0 leaves every branch level with its upstream" {
+    local repo="${BATS_TEST_TMPDIR}/level"
+    git-fake --seed 13 --trunk 6 --merged 2 --branches 5 --diverge 0 "$repo" > /dev/null
+
+    local branch
+    while IFS= read -r branch; do
+        assert_equal \
+            "$(git -C "$repo" rev-parse "$branch")" \
+            "$(git -C "$repo" rev-parse "origin/$branch")"
+    done < <(printf 'main\n'; active_branches "$repo")
 }
 
 @test "Topology: The first remote is complete, the others hold a subset of it" {
@@ -553,6 +666,7 @@ complete_line() {
     assert_line "--branches"
     assert_line "--commits-per-branch"
     assert_line "--remotes"
+    assert_line "--diverge"
     assert_line "--seed"
     assert_line "--start-date"
     assert_line "--force"
@@ -597,7 +711,7 @@ complete_line() {
 @test "Completion: Options taking a value offer nothing" {
     local opt
     for opt in --trunk --merged --branches --commits-per-branch --seed \
-        --start-date --base-branch --remotes; do
+        --start-date --base-branch --remotes --diverge; do
         run complete_line "$opt" ''
         assert_output ""
     done

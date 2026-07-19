@@ -72,10 +72,13 @@ Bare remotes live inside it:
 ```
 
 `--remotes` takes a comma-separated list and defaults to a lone `origin`.
-The **first** remote is complete: `push_all_to` sends every surviving branch,
-with `-u`, so local branches track their counterpart the way a clone's would.
+The **first** remote is complete: `push_all_to` sends every surviving branch
+and points each local branch at its counterpart the way a clone's would.
 Each **subsequent** remote gets the trunk plus a coin-flipped subset of the active branches
-(`push_subset_to`), and no `-u` — a fork's shape, with tracking still pointing at the first remote.
+(`push_subset_to`), and sets no tracking — a fork's shape, with tracking still pointing at the first remote.
+
+Tracking is set with an explicit `git branch --set-upstream-to` rather than `push -u`,
+because `-u` keys off the *source* ref, and that is not a branch when `--diverge` publishes `$ref~N`.
 
 `push_subset_to` reads `GIT_FAKE_ACTIVE_BRANCHES`, appended to by `do_active_branch`,
 rather than re-deriving the set from the refs.
@@ -86,6 +89,45 @@ the same invariant the push-last ordering already guaranteed.
 > Remote names are validated against a charset narrower than git's own (`[A-Za-z0-9][A-Za-z0-9._-]*`):
 > each one is also a directory under `.remotes/`.
 > The list is matched as a whole rather than name by name, because `read -a` silently drops a single trailing empty field — `origin,` would otherwise pass as `origin`.
+
+### `--diverge` — gaps against the upstream
+
+Without it every branch is published at its tip and `git status` is always clean, which no real repository is.
+`--diverge N` moves one side of each branch by up to N commits: **ahead** publishes `$ref~N` and keeps the tip local
+(committed, not pushed), **behind** publishes the tip and rewinds the local ref (pushed by someone else, not pulled).
+`pick_gap` draws a signed gap uniformly over `-N..+N`, so one branch in `2N+1` stays level.
+
+Secondary remotes drift too, but only ever **backwards**: `push_lagging` publishes `$ref~k` for a per-remote `k`,
+so `upstream` and `fork` trail the working copy — and each other — by different amounts.
+Only the first remote gets a *signed* gap, since only it carries tracking and only tracking gives "ahead"/"behind" a meaning.
+
+Neither side is ever ahead *and* behind at once.
+True divergence would mean creating commits after the generation phase,
+dragging the clock and the author pool into the push path for one extra word from `git status`.
+
+N counts **first-parent steps of the branch's own history**, which has two consequences worth knowing:
+
+- `~N` walks first parents, so the ceiling is the first-parent depth, *not* `rev-list --count` —
+  on a trunk carrying merge bubbles the latter is far larger and would overshoot into an invalid rev.
+- A gap that spans a merge takes the merged branch along with it,
+  so `git status` legitimately reports a larger total than N on the trunk.
+
+The clamp is `depth - 1`, keeping both ends of the gap on commits the branch owns.
+Landing exactly on the fork point is what that last `- 1` excludes: it would draw the branch's label onto the trunk.
+
+> [!WARNING]  
+> **Measure spans from a captured SHA, never from the branch `main`.**
+> `capture_branch_bases` records where each branch's own history starts — its fork point, or the root commit for the trunk —
+> once, before any ref moves.
+> Sizing a branch as `$GIT_FAKE_BASE_BRANCH..$ref` instead re-measures it against a *different* commit
+> the moment the trunk is rewound, inflating every span taken afterwards by exactly the commits the trunk just dropped.
+> That is enough to push a branch clean off its own history and onto a trunk commit.
+> The base is a fixed SHA, so the span stays correct however the refs move around it —
+> which is also what lets `push_lagging` measure again, later, and get the *remaining* span after a rewind.
+
+`rewind_branch` uses `git update-ref`, not `reset --hard` or `branch -f`, so it need not care which branch is checked out.
+That is safe only because every commit here is empty:
+every tree in the repository is *the* empty tree, so moving even the current branch cannot leave the index or worktree behind.
 
 `exclude_remotes_dir()` writes a `.gitignore` containing `*` **inside** `.remotes/`.
 It ignores every entry there, itself included.

@@ -18,6 +18,7 @@ GIT_FAKE_MERGED=""                 # --merged
 GIT_FAKE_BRANCHES=""               # -b|--branches
 GIT_FAKE_COMMITS_PER_BRANCH=""     # -c|--commits-per-branch
 GIT_FAKE_REMOTES=""                # -r|--remotes; comma-separated names
+GIT_FAKE_DIVERGE=""                # --diverge; max gap from upstream, 0 = off
 GIT_FAKE_SEED=""                   # -s|--seed; empty = non-deterministic
 GIT_FAKE_START=""                  # --start-date
 GIT_FAKE_FORCE=0                   # -f|--force
@@ -34,6 +35,7 @@ declare -A GIT_FAKE_USED_NAMES=()      # branch-name uniqueness
 declare -a GIT_FAKE_MAIN_CHAIN=()      # trunk's first-parent chain, oldest first
 declare -a GIT_FAKE_REMOTE_LIST=()     # $GIT_FAKE_REMOTES split, filled by validate_args
 declare -a GIT_FAKE_ACTIVE_BRANCHES=() # surviving branches, in creation order
+declare -A GIT_FAKE_BRANCH_BASE=()     # branch -> where its own history starts
 
 ##  Presentation  #############################################################
 
@@ -128,6 +130,16 @@ ${b}OPTIONS${r}
         one holds every branch and is what local branches track; each of the
         others gets the trunk plus a random subset of the active branches.
 
+    ${b}--diverge${r} ${u}N${r}
+        Leave branches out of sync with their upstream, by up to N commits of
+        their own (default: 0, everything in sync). Each branch independently
+        ends up ahead (commits not pushed yet), behind (commits not pulled
+        yet) or level. On the trunk a gap that spans a merge takes the merged
+        branch along with it, so git can report a larger total than N.
+
+        Only the first --remotes entry is affected: it alone is tracked, and
+        ahead/behind only mean anything against a tracked branch.
+
     ${b}-s${r}, ${b}--seed${r} ${u}N${r}
         Seed the RNG. The same seed reproduces the same topology, branch
         names and messages. Commit SHAs are not guaranteed to match.
@@ -155,6 +167,7 @@ ${b}EXAMPLES${r}
     git-fake --trunk 8 --merged 3 --branches 4 -c 5 /tmp/demo --force
     git-fake --trunk 12 --merged 3 --rm /tmp/scratch
     git-fake --remotes origin,upstream,fork /tmp/demo
+    git-fake --diverge 2 /tmp/demo
 EOF
 }
 
@@ -482,12 +495,100 @@ add_remote() {
     git remote add "$name" "$GIT_FAKE_REMOTES_DIR/$name" || exit "$ERR_GIT"
 }
 
-push_all_to() {
-    local remote=$1 ref
+# Where each branch's own history starts: its fork point, or the root commit
+# for the trunk. Captured as a SHA, once, before anything moves a ref -- a
+# branch measured against the *branch* 'main' would be re-measured against a
+# different commit the moment the trunk is rewound, and every gap taken after
+# that would come out too large.
+capture_branch_bases() {
+    local ref base
+    GIT_FAKE_BRANCH_BASE=()
     while IFS= read -r ref; do
-        # -u: local branches track their remote counterpart, as clones would
-        git push -q -u "$remote" "refs/heads/$ref:refs/heads/$ref" || exit "$ERR_GIT"
+        if [[ $ref == "$GIT_FAKE_BASE_BRANCH" ]]; then
+            base=$(git rev-list --max-parents=0 --first-parent "$ref")
+        else
+            base=$(git merge-base "$GIT_FAKE_BASE_BRANCH" "$ref")
+        fi || exit "$ERR_GIT"
+        GIT_FAKE_BRANCH_BASE[$ref]=$base
     done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
+}
+
+# How far back $1 may travel and still land on a commit it owns, clamped to
+# --diverge. The trunk owns everything down to the root; a branch owns only
+# what sits above its fork point, so it has to stop one short of it -- a ref
+# parked on the fork point would draw the branch's label onto the trunk.
+# --first-parent because that is what '~N' walks: counting every reachable
+# commit would overshoot a trunk carrying merge bubbles.
+# Measured live, so a branch already rewound reports the shorter span left.
+pick_span() {
+    REPLY=$(git rev-list --count --first-parent "${GIT_FAKE_BRANCH_BASE[$1]}..$1") \
+        || exit "$ERR_GIT"
+    [[ $1 == "$GIT_FAKE_BASE_BRANCH" ]] || REPLY=$((REPLY - 1))
+    ((REPLY > GIT_FAKE_DIVERGE)) && REPLY=$GIT_FAKE_DIVERGE
+    ((REPLY > 0)) || REPLY=0
+}
+
+# How far a branch sits from its upstream, as a signed count: >0 local ahead
+# by N (the tip is never published), <0 local behind by N (the tip is published
+# and the local ref falls back from it), 0 in sync.
+# REPLY, never command substitution: $RANDOM has to be drawn in this shell.
+pick_gap() {
+    REPLY=0
+    ((GIT_FAKE_DIVERGE)) || return
+
+    pick_span "$1"
+    local max=$REPLY
+    ((max > 0)) || return
+
+    # Uniform over -max..+max, so 1 branch in (2*max + 1) stays level.
+    REPLY=$((RANDOM % (2 * max + 1) - max))
+}
+
+# Move a local branch back, leaving the published commits ahead of it.
+# 'update-ref' rather than 'reset --hard' or 'branch -f': it does not care
+# which branch is checked out. Safe because every commit here is empty, so
+# every tree in the repository is the empty tree -- moving even the current
+# branch cannot leave the index or the worktree behind.
+rewind_branch() {
+    git update-ref "refs/heads/$1" "refs/heads/$1~$2" || exit "$ERR_GIT"
+}
+
+push_all_to() {
+    local remote=$1 ref gap src
+    while IFS= read -r ref; do
+        pick_gap "$ref"
+        gap=$REPLY
+
+        # Ahead: publish an older commit and keep the tip local.
+        src="refs/heads/$ref"
+        ((gap > 0)) && src="$src~$gap"
+        git push -q "$remote" "$src:refs/heads/$ref" || exit "$ERR_GIT"
+
+        # Local branches track their remote counterpart, as clones would.
+        # Set explicitly rather than with 'push -u', which keys off the source
+        # ref -- and that is not a branch when we publish $ref~N.
+        git branch -q --set-upstream-to="$remote/$ref" "$ref" || exit "$ERR_GIT"
+
+        # Behind: the tip is published, the local branch falls back from it.
+        ((gap < 0)) && rewind_branch "$ref" "$((-gap))"
+    done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
+}
+
+# Publish $2 on $1 a few commits short of where the working copy holds it, so
+# each secondary trails on its own. Only ever behind: a remote carrying commits
+# the working copy lacks would be true divergence, which nothing here creates.
+# The span is measured now, after any rewind, so the lag stacks on top of it
+# without either one reaching past the branch's own history.
+push_lagging() {
+    local remote=$1 ref=$2 lag=0 src="refs/heads/$2"
+
+    if ((GIT_FAKE_DIVERGE)); then
+        pick_span "$ref"
+        ((REPLY > 0)) && lag=$((RANDOM % (REPLY + 1)))
+    fi
+
+    ((lag > 0)) && src="$src~$lag"
+    git push -q "$remote" "$src:refs/heads/$ref" || exit "$ERR_GIT"
 }
 
 # Secondary remotes hold the trunk plus a coin-flipped subset of the active
@@ -496,12 +597,11 @@ push_all_to() {
 # Landing nothing but the trunk is a legitimate outcome, not a bug.
 push_subset_to() {
     local remote=$1 ref
-    git push -q "$remote" \
-        "refs/heads/$GIT_FAKE_BASE_BRANCH:refs/heads/$GIT_FAKE_BASE_BRANCH" || exit "$ERR_GIT"
+    push_lagging "$remote" "$GIT_FAKE_BASE_BRANCH"
 
     for ref in "${GIT_FAKE_ACTIVE_BRANCHES[@]}"; do
         ((RANDOM % 2)) || continue
-        git push -q "$remote" "refs/heads/$ref:refs/heads/$ref" || exit "$ERR_GIT"
+        push_lagging "$remote" "$ref"
     done
 }
 
@@ -647,6 +747,10 @@ build_repo() {
         do_active_branch "$size"
     done
 
+    # Fix every branch's starting point before the first ref moves: gaps and
+    # lags are all measured from it.
+    capture_branch_bases
+
     # The first remote is complete; the rest get a subset.
     local remote
     push_all_to "${GIT_FAKE_REMOTE_LIST[0]}"
@@ -689,6 +793,7 @@ apply_baseline_defaults() {
     : "${GIT_FAKE_BRANCHES:=2}"
     : "${GIT_FAKE_COMMITS_PER_BRANCH:=3}"
     : "${GIT_FAKE_REMOTES:=origin}"
+    : "${GIT_FAKE_DIVERGE:=0}"
     : "${GIT_FAKE_START:=2025-01-06 09:00:00}"
     : "${GIT_FAKE_TARGET:=./git-fake-demo}"
 }
@@ -714,6 +819,10 @@ config_row() {
 }
 
 print_config() {
+    # 'off' rather than 0, the way seed reads 'random' when unset.
+    local diverge=off
+    ((GIT_FAKE_DIVERGE)) && diverge="-$GIT_FAKE_DIVERGE..+$GIT_FAKE_DIVERGE"
+
     echolor "Building demo repository" bold
     config_row "preset"             "$GIT_FAKE_PRESET"                 "-p, --preset"
     config_row "target"             "$GIT_FAKE_TARGET"                 ""
@@ -723,6 +832,7 @@ print_config() {
     config_row "active branches"    "$GIT_FAKE_BRANCHES"               "-b, --branches"
     config_row "commits per branch" "1-$GIT_FAKE_COMMITS_PER_BRANCH"   "-c, --commits-per-branch"
     config_row "remotes"            "$GIT_FAKE_REMOTES"                "-r, --remotes"
+    config_row "diverge"            "$diverge"                         "--diverge"
     config_row "seed"               "${GIT_FAKE_SEED:-random}"         "-s, --seed"
     config_row "start date"         "$GIT_FAKE_START"                  "--start-date"
     echo
@@ -751,6 +861,7 @@ parse_args() {
             -b | --branches)            require_value "$@"; GIT_FAKE_BRANCHES=$2;            shift 2 ;;
             -c | --commits-per-branch)  require_value "$@"; GIT_FAKE_COMMITS_PER_BRANCH=$2;  shift 2 ;;
             -r | --remotes)             require_value "$@"; GIT_FAKE_REMOTES=$2;             shift 2 ;;
+            --diverge)                  require_value "$@"; GIT_FAKE_DIVERGE=$2;             shift 2 ;;
             -s | --seed)                require_value "$@"; GIT_FAKE_SEED=$2;                shift 2 ;;
             --start-date)               require_value "$@"; GIT_FAKE_START=$2;               shift 2 ;;
 
@@ -779,7 +890,7 @@ parse_args() {
 
 validate_args() {
     local knob name value
-    for knob in TRUNK MERGED BRANCHES COMMITS_PER_BRANCH; do
+    for knob in TRUNK MERGED BRANCHES COMMITS_PER_BRANCH DIVERGE; do
         name="GIT_FAKE_$knob"
         value=${!name}
         if ! is_uint "$value"; then

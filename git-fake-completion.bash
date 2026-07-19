@@ -22,6 +22,7 @@ _GIT_FAKE_OPTION_GROUPS=(
     "-b --branches"
     "-c --commits-per-branch"
     "-r --remotes"
+    "--diverge"
     "-s --seed"
     "--start-date"
     "-f --force"
@@ -35,7 +36,7 @@ _git_fake_takes_value() {
     case $1 in
         -p | --preset | --base-branch | --trunk | --merged | \
             -b | --branches | -c | --commits-per-branch | \
-            -r | --remotes | -s | --seed | --start-date)
+            -r | --remotes | --diverge | -s | --seed | --start-date)
             return 0
             ;;
         *) return 1 ;;

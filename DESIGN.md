@@ -206,14 +206,22 @@ Nothing needs deleting on the remote: the push happens later, so the ref is neve
 
 Only once the trunk is complete are active branches attached,
 at **recent-weighted** points of its first-parent chain (0 = initial commit, 100 = tip).
-Targets are loose, steeper than linear toward the top:
+Targets above the floor are loose, steeper than linear toward the top;
+the bottom 10% is a hard exclusion:
 
 | Fork position | Share |
-| ------------- | ----- |
-| at the tip    | 30%   |
-| 75–100%       | 30%   |
-| 50–75%        | 25%   |
-| below 50%     | 15%   |
+|:--------------|------:|
+| at the tip    |   35% |
+| 75–100%       |   35% |
+| 50–75%        |   20% |
+| 10–50%        |   10% |
+| below 10%     |    0% |
+
+Nothing forks below 10%: the earliest commits are the project's prehistory,
+and a branch hanging off them reads as noise rather than as abandoned work.
+That floor is proportional and the percentage-to-index scaling floors,
+so below ~10 trunk commits it still resolves to the initial commit —
+the exclusion only really bites on a trunk long enough for 10% to clear one commit.
 
 For each branch the clock is **rewound to its fork commit's date** before committing.
 Most active branches therefore look like fresh work,

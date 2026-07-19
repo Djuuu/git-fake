@@ -484,23 +484,43 @@ push_all_to() {
 
 # Recent-weighted point on the trunk's first-parent chain: most active
 # branches are recent work, with the odd long-abandoned one further down.
-#   30% fork at the tip, 30% in 75-100%, 25% in 50-75%, 15% below 50%.
+#
+# Two independent draws. The first, roll, selects a weighted slice of the distribution;
+# the second picks a position inside that slice's range. Bash has no weighted choice,
+# so the slices are laid end to end across 0-99 and roll lands in exactly one of them.
+# Each 'elif' therefore tests only the gap left by the one before it:
+# a slice's weight is the WIDTH of that gap, not the threshold it is written with.
+#
+#   weight   roll <   fork position   pct drawn from
+#     35%      35     at the tip      (no draw; uses last directly)
+#     35%      70     75-100%         75 + 0..24
+#     20%      90     50-75%          50 + 0..24
+#     10%     (else)  10-50%          10 + 0..39
+#      0%       --    below 10%       never drawn
+#
+# Nothing forks below 10%: the earliest commits are the project's prehistory,
+# and a branch hanging off them reads as noise rather than as abandoned work.
 pick_fork_point() {
+    # Index of the trunk tip; the chain is oldest-first,
+    # so 0 is the initial commit and 'last' is the newest commit.
     local last=$((${#GIT_FAKE_MAIN_CHAIN[@]} - 1))
-    local r=$((RANDOM % 100)) pct
+    local roll=$((RANDOM % 100)) pct
 
-    if ((r < 30)); then
+    if ((roll < 35)); then
         REPLY=${GIT_FAKE_MAIN_CHAIN[last]}
         return
-    elif ((r < 60)); then
+    elif ((roll < 70)); then
         pct=$((75 + RANDOM % 25))
-    elif ((r < 85)); then
+    elif ((roll < 90)); then
         pct=$((50 + RANDOM % 25))
     else
-        pct=$((RANDOM % 50))
+        pct=$((10 + RANDOM % 40))
     fi
 
-    # Integer math; last=0 degenerates safely to the initial commit.
+    # Scale the percentage to an index: pct% of the way along the chain.
+    # Integer math, so this floors - on a short trunk the 10% floor above
+    # can still land on index 0.
+    # last=0 degenerates safely to that same initial commit.
     REPLY=${GIT_FAKE_MAIN_CHAIN[pct * last / 100]}
 }
 

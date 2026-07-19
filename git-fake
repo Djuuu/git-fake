@@ -137,7 +137,7 @@ ${b}OPTIONS${r}
     ${b}--list-presets${r}
         List available presets and exit.
 
-    ${b}-h${r}, ${b}--usage${r}
+    ${b}-h${r}, ${b}--help${r}, ${b}--usage${r}
         Show this help and exit.
 
 ${b}EXAMPLES${r}

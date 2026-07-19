@@ -249,6 +249,36 @@ so a typo'd `--start-date` cannot cost the user a `--force`'d directory.
 `dir_not_empty()` uses `find -mindepth 1 -maxdepth 1 -print -quit`, not `ls -A`.
 There is deliberately no "target exists but is a file" check — `mkdir`'s own error is already clear.
 
+## Shell completion
+
+`git-fake-completion.bash` is a separate sourceable file,
+with no dependency on the `bash-completion` package (bash 4+, like `git-fake` itself).
+
+The option list is static, but **presets are read live** — from the binary being completed
+rather than a bare `git-fake`, so `./git-fake -p <Tab>` offers the local script's presets:
+
+```bash
+presets=$("${COMP_WORDS[0]}" --list-presets 2> /dev/null)
+```
+
+Adding a `preset_*` function therefore changes the offer with no edit here.
+
+Options are declared in groups so that aliases retire as a unit —
+offering `--branches` after `-b` would be a lie.
+The positional is dropped once given, a second one being `Unexpected argument`, not a completion.
+
+> [!WARNING]  
+> **Never offer a value list for a free-form option.**
+> Readline *inserts* a unique prefix match instead of listing it,
+> so a `--seed` hint of `42` would silently turn a typed `--seed 4` into a different repository.
+> Only `--preset` completes a value.
+
+The positional target is handed to readline itself with `compopt -o dirnames`
+(which fires only because `COMPREPLY` is left empty):
+`compgen -d` gets quoting, the trailing slash and `match-hidden-files` wrong.
+Registering the compspec on the bare name covers `./git-fake` too —
+bash retries it on the portion after the final slash.
+
 ## Conventions
 
 House style, shared with git-context-graph and git-mr:

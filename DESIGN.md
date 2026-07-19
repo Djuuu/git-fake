@@ -219,9 +219,12 @@ the bottom 10% is a hard exclusion:
 
 Nothing forks below 10%: the earliest commits are the project's prehistory,
 and a branch hanging off them reads as noise rather than as abandoned work.
-That floor is proportional and the percentage-to-index scaling floors,
-so below ~10 trunk commits it still resolves to the initial commit —
-the exclusion only really bites on a trunk long enough for 10% to clear one commit.
+
+The percentage-to-index scaling rounds **up** — `(pct * last + 99) / 100` — so the floor
+clears the initial commit at every trunk length; rounding down would honor it only past ~10 commits.
+Rounding up is also the right direction to err in: it nudges a fork toward the tip,
+the way the weights already lean.
+A one-commit trunk still degenerates safely to the initial commit, `99` being below `100`.
 
 For each branch the clock is **rewound to its fork commit's date** before committing.
 Most active branches therefore look like fresh work,

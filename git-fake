@@ -518,10 +518,8 @@ pick_fork_point() {
     fi
 
     # Scale the percentage to an index: pct% of the way along the chain.
-    # Integer math, so this floors - on a short trunk the 10% floor above
-    # can still land on index 0.
-    # last=0 degenerates safely to that same initial commit.
-    REPLY=${GIT_FAKE_MAIN_CHAIN[pct * last / 100]}
+    # '+ 99' rounds up, so the 10% floor above always clears the initial commit.
+    REPLY=${GIT_FAKE_MAIN_CHAIN[(pct * last + 99) / 100]}
 }
 
 # Fork from $3 (default: current trunk tip), commit, come back to the trunk.

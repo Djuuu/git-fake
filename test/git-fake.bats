@@ -318,33 +318,26 @@ assert_branch_name() {
 }
 
 @test "Topology: Active branches fork above the floor and inherit their fork point's date" {
-    local repo="${BATS_TEST_TMPDIR}/forks"
-    # A trunk long enough for the 10% floor to clear the initial commit: the
-    # percentage-to-index scaling floors, so on a short trunk it cannot.
-    git-fake --seed 3 --trunk 30 --merged 2 --branches 8 "$repo" > /dev/null
-
-    local -a chain
-    mapfile -t chain < <(trunk_chain "$repo")
-    local last=$((${#chain[@]} - 1))
-
-    local -A index=()
-    local i
-    for i in "${!chain[@]}"; do
-        index[${chain[i]}]=$i
-    done
-
-    local branch base pos
+    local branch base
     while IFS= read -r branch; do
-        base=$(git -C "$repo" merge-base main "$branch")
-        pos=${index[$base]}
-        assert [ -n "$pos" ]
-
-        # The documented floor, floored the same way the implementation floors it.
-        assert [ "$pos" -ge $((10 * last / 100)) ]
+        base=$(git -C "$FIXTURE" merge-base main "$branch")
 
         # An old fork keeps old dates: the branch never predates what it forked from.
-        assert [ "$(git -C "$repo" log --format='%at' "main..$branch" | tail -1)" \
-            -ge "$(git -C "$repo" log -1 --format='%at' "$base")" ]
+        assert [ "$(git -C "$FIXTURE" log --format='%at' "main..$branch" | tail -1)" \
+            -ge "$(git -C "$FIXTURE" log -1 --format='%at' "$base")" ]
+    done < <(active_branches "$FIXTURE")
+
+    # The floor, pinned at the shortest trunk that can express it: with two
+    # commits every weighted draw scales to the same index, so rounding down
+    # would put every non-tip fork on the initial commit and rounding up puts
+    # none there. A longer trunk hides the difference behind the arithmetic.
+    local repo="${BATS_TEST_TMPDIR}/shallow"
+    git-fake --seed 3 --trunk 2 --merged 0 --branches 8 "$repo" > /dev/null
+
+    local root
+    root=$(git -C "$repo" rev-list --max-parents=0 main)
+    while IFS= read -r branch; do
+        assert_not_equal "$(git -C "$repo" merge-base main "$branch")" "$root"
     done < <(active_branches "$repo")
 }
 

@@ -1,0 +1,528 @@
+#!/usr/bin/env bats
+
+load "test_helper/bats-support/load"
+load "test_helper/bats-assert/load"
+
+################################################################################
+# Setup
+
+# Isolate the whole run from the current user's git config.
+export GIT_CONFIG_GLOBAL="${BATS_TEST_DIRNAME}/.gitconfig"
+export GIT_CONFIG_SYSTEM=/dev/null
+
+git-fake() {
+    "${BATS_TEST_DIRNAME}"/../git-fake "$@"
+}
+
+setup_file() {
+    # has_colors() keys off these; a stray FORCE_COLOR would put escape
+    # sequences in every $output.
+    unset FORCE_COLOR NO_COLOR
+
+    # One repository shared by the read-only structural tests. Generating is
+    # cheap, but not free, and nothing below mutates it.
+    export FIXTURE="${BATS_FILE_TMPDIR}/fixture"
+    export FIXTURE_TRUNK=8 FIXTURE_MERGED=3 FIXTURE_BRANCHES=4 FIXTURE_SIZE=4
+
+    "${BATS_TEST_DIRNAME}"/../git-fake --seed 42 \
+        --trunk "$FIXTURE_TRUNK" --merged "$FIXTURE_MERGED" \
+        --branches "$FIXTURE_BRANCHES" --commits-per-branch "$FIXTURE_SIZE" \
+        "$FIXTURE" > /dev/null
+}
+
+################################################################################
+# Wrappers & utilities
+
+# What the same seed must reproduce: topology, names, authors, messages.
+# SHAs are deliberately excluded -- they carry the commit dates' timezone and
+# the parent chain, and pinning them would test git, not git-fake.
+graph() {
+    git -C "$1" log --graph --all --pretty='%d %an %s'
+}
+
+# Everything but the trunk.
+active_branches() {
+    git -C "$1" for-each-ref --format='%(refname:short)' refs/heads/ \
+        | grep -vx main
+}
+
+# The trunk's first-parent chain, oldest first (index 0 = initial commit).
+trunk_chain() {
+    git -C "$1" rev-list --first-parent --reverse main
+}
+
+# git-fake runs main() when sourced, so lift the pool declarations out of it
+# instead. Assertions then follow pool edits automatically, rather than
+# freezing today's nouns and verbs into the test file.
+load_pools() {
+    eval "$(sed -n '/^GIT_FAKE_[A-Z_]*=(/,/^)/p' "${BATS_TEST_DIRNAME}"/../git-fake)"
+}
+
+assert_in_pool() {
+    local needle=$1 pool_name=$2 item
+    local -n pool="$pool_name"
+
+    for item in "${pool[@]}"; do
+        [[ $item == "$needle" ]] && return 0
+    done
+    fail "'$needle' is not in $pool_name"
+}
+
+# Every component of a branch name must come from its own pool: the kind names
+# the verb pool, and the noun may itself contain a dash ('retry-logic'), so the
+# remainder is matched against the noun pool rather than split on the next dash.
+assert_branch_name() {
+    local name=$1 kind verb rest noun tail
+
+    run git check-ref-format "refs/heads/$name"
+    assert_success
+
+    # A collision suffix ('-2') is appended after the pools have had their say.
+    rest=${name%-[0-9]}
+
+    kind=${rest%%/*}
+    rest=${rest#*/}
+    assert_in_pool "$kind" GIT_FAKE_BRANCH_KINDS
+
+    verb=${rest%%-*}
+    rest=${rest#*-}
+    assert_in_pool "$verb" "GIT_FAKE_VERBS_${kind^^}"
+
+    for noun in "${GIT_FAKE_BRANCH_NOUNS[@]}"; do
+        [[ $rest == "$noun" ]] && return 0
+        if [[ $rest == "$noun-"* ]]; then
+            tail=${rest#"$noun-"}
+            assert_in_pool "$tail" GIT_FAKE_BRANCH_TAILS
+            return 0
+        fi
+    done
+    fail "No pool noun begins '$rest' (branch '$name')"
+}
+
+################################################################################
+# Arguments
+
+@test "Arguments: Presets are listed" {
+    run git-fake --list-presets
+    assert_success
+    assert_output "simple"
+}
+
+@test "Arguments: Usage is shown on request" {
+    run git-fake -h
+    assert_success
+    assert_output --partial "git-fake - generate a fake Git repository"
+
+    run git-fake --usage
+    assert_success
+    assert_output --partial "SYNOPSIS"
+}
+
+@test "Arguments: An unknown preset is refused, and names the ones that exist" {
+    local target="${BATS_TEST_TMPDIR}/never"
+
+    run git-fake --preset nope "$target"
+    assert_failure 9
+    assert_output --partial "Unknown preset: nope"
+    assert_output --partial "simple"
+    assert [ ! -e "$target" ]
+}
+
+@test "Arguments: Bad arguments are refused before anything is created" {
+    local target="${BATS_TEST_TMPDIR}/never"
+
+    run git-fake --bogus "$target"
+    assert_failure 9
+    assert_output --partial "Unknown option: --bogus"
+
+    run git-fake "$target" extra
+    assert_failure 9
+    assert_output --partial "Unexpected argument: extra"
+
+    run git-fake "$target" --seed
+    assert_failure 9
+    assert_output --partial "Option --seed requires a value"
+
+    run git-fake --trunk abc "$target"
+    assert_failure 9
+    assert_output --partial "--trunk must be a non-negative integer"
+
+    run git-fake --trunk 0 "$target"
+    assert_failure 9
+    assert_output --partial "--trunk must be at least 1"
+
+    run git-fake --commits-per-branch 0 "$target"
+    assert_failure 9
+    assert_output --partial "--commits-per-branch must be at least 1"
+
+    run git-fake --seed later "$target"
+    assert_failure 9
+    assert_output --partial "--seed must be a non-negative integer"
+
+    run git-fake --start-date "the day before" "$target"
+    assert_failure 9
+    assert_output --partial "Invalid --start-date"
+
+    # The point of all of the above: none of it reached the filesystem.
+    assert [ ! -e "$target" ]
+}
+
+@test "Arguments: The config summary reports the resolved knobs" {
+    local target="${BATS_TEST_TMPDIR}/cfg"
+
+    run git-fake --seed 5 --trunk 1 --merged 0 --branches 0 "$target"
+    assert_success
+    assert_line --regexp '^  trunk commits +1 '
+    assert_line --regexp '^  seed +5 '
+
+    run git-fake --force --trunk 1 --merged 0 --branches 0 "$target"
+    assert_success
+    assert_line --regexp '^  seed +random'
+}
+
+################################################################################
+# Determinism
+
+@test "Determinism: The same seed reproduces the same repository" {
+    git-fake --seed 7 --trunk 6 --merged 2 --branches 3 "${BATS_TEST_TMPDIR}/a" > /dev/null
+    git-fake --seed 7 --trunk 6 --merged 2 --branches 3 "${BATS_TEST_TMPDIR}/b" > /dev/null
+
+    assert_equal "$(graph "${BATS_TEST_TMPDIR}/a")" "$(graph "${BATS_TEST_TMPDIR}/b")"
+}
+
+@test "Determinism: A different seed produces a different repository" {
+    git-fake --seed 7 --trunk 6 --merged 2 --branches 3 "${BATS_TEST_TMPDIR}/a" > /dev/null
+    git-fake --seed 8 --trunk 6 --merged 2 --branches 3 "${BATS_TEST_TMPDIR}/c" > /dev/null
+
+    assert_not_equal "$(graph "${BATS_TEST_TMPDIR}/a")" "$(graph "${BATS_TEST_TMPDIR}/c")"
+}
+
+################################################################################
+# Identity and dates
+
+@test "Identity: Only pool identities ever reach a commit" {
+    load_pools
+
+    local expected author
+    for author in "${GIT_FAKE_AUTHORS[@]}"; do
+        expected+="${author%%|*} <${author##*|}>"$'\n'
+    done
+
+    run git -C "$FIXTURE" log --all --format='%an <%ae>%n%cn <%ce>'
+    assert_success
+
+    local identity
+    while IFS= read -r identity; do
+        grep -Fxq -- "$identity" <<< "$expected" \
+            || fail "'$identity' authored a commit but is not in GIT_FAKE_AUTHORS"
+    done < <(sort -u <<< "$output")
+
+    # The identity configured for this test run is the one that must never leak.
+    refute_line "Real User <real.user@invalid.test>"
+}
+
+@test "Identity: Commit dates come from the virtual clock" {
+    run git -C "$FIXTURE" log --all --format='%ad' --date=short
+    assert_success
+    refute_line "$(date +%F)"
+
+    # The oldest commit sits at the documented default start date.
+    assert_equal "$(git -C "$FIXTURE" log --reverse --format='%ad' --date=short main | head -1)" \
+        "2025-01-06"
+
+    # ...and follows --start-date when given.
+    git-fake --seed 1 --trunk 2 --merged 0 --branches 0 \
+        --start-date "2019-03-04 08:00:00" "${BATS_TEST_TMPDIR}/dated" > /dev/null
+    assert_equal "$(git -C "${BATS_TEST_TMPDIR}/dated" log --reverse --format='%ad' --date=short | head -1)" \
+        "2019-03-04"
+}
+
+@test "Identity: The trunk is the maintainer's work, and every branch has a single author" {
+    load_pools
+
+    local trunk_authors
+    trunk_authors=$(git -C "$FIXTURE" log --first-parent --no-merges main --format='%an' | sort -u)
+    assert_equal "$trunk_authors" "${GIT_FAKE_AUTHORS[0]%%|*}"
+
+    # A merge is authored by whoever wrote the branch it brings in.
+    local merge parents authors
+    while read -r merge parents; do
+        authors=$(git -C "$FIXTURE" log --format='%an' "${parents% *}..${parents#* }" | sort -u)
+        assert_equal "$(wc -l <<< "$authors")" "1"
+        assert_equal "$(git -C "$FIXTURE" log -1 --format='%an' "$merge")" "$authors"
+    done < <(git -C "$FIXTURE" log --merges --format='%H %P' main)
+
+    local branch
+    while IFS= read -r branch; do
+        authors=$(git -C "$FIXTURE" log --format='%an' "main..$branch" | sort -u)
+        assert_equal "$(wc -l <<< "$authors")" "1"
+    done < <(active_branches "$FIXTURE")
+}
+
+################################################################################
+# Topology
+
+@test "Topology: Knobs are honored exactly" {
+    assert_equal "$(git -C "$FIXTURE" log --first-parent --no-merges main --oneline | wc -l)" \
+        "$FIXTURE_TRUNK"
+    assert_equal "$(git -C "$FIXTURE" log --merges --first-parent main --oneline | wc -l)" \
+        "$FIXTURE_MERGED"
+    assert_equal "$(active_branches "$FIXTURE" | wc -l)" "$FIXTURE_BRANCHES"
+
+    # Each active branch carries 1..--commits-per-branch commits.
+    local branch size
+    while IFS= read -r branch; do
+        size=$(git -C "$FIXTURE" rev-list --count "main..$branch")
+        assert [ "$size" -ge 1 ]
+        assert [ "$size" -le "$FIXTURE_SIZE" ]
+    done < <(active_branches "$FIXTURE")
+
+    # A range only binds at its edge: with a maximum of 1, every branch --
+    # active or merged -- must be exactly one commit.
+    local repo="${BATS_TEST_TMPDIR}/single"
+    git-fake --seed 5 --trunk 3 --merged 2 --branches 3 \
+        --commits-per-branch 1 "$repo" > /dev/null
+
+    while IFS= read -r branch; do
+        assert_equal "$(git -C "$repo" rev-list --count "main..$branch")" "1"
+    done < <(active_branches "$repo")
+
+    local parents
+    while read -r parents; do
+        assert_equal "$(git -C "$repo" rev-list --count "${parents% *}..${parents#* }")" "1"
+    done < <(git -C "$repo" log --merges --first-parent main --format='%P')
+}
+
+@test "Topology: Merged branches are deleted, but their merge bubbles keep the name" {
+    local subject name
+    while IFS= read -r subject; do
+        name=${subject#Merge branch \'}
+        name=${name%\'}
+        assert_not_equal "$name" "$subject"
+
+        refute [ -n "$(git -C "$FIXTURE" for-each-ref "refs/heads/$name")" ]
+        refute [ -n "$(git -C "$FIXTURE" for-each-ref "refs/remotes/origin/$name")" ]
+    done < <(git -C "$FIXTURE" log --merges --first-parent main --format='%s')
+}
+
+@test "Topology: Every surviving branch is pushed to origin and tracks it" {
+    local branch
+    while IFS= read -r branch; do
+        assert_equal \
+            "$(git -C "$FIXTURE" rev-parse "$branch")" \
+            "$(git -C "$FIXTURE" rev-parse "origin/$branch")"
+        assert_equal \
+            "$(git -C "$FIXTURE" for-each-ref --format='%(upstream:short)' "refs/heads/$branch")" \
+            "origin/$branch"
+    done < <(printf 'main\n'; active_branches "$FIXTURE")
+}
+
+@test "Topology: Active branches fork above the floor and inherit their fork point's date" {
+    local repo="${BATS_TEST_TMPDIR}/forks"
+    # A trunk long enough for the 10% floor to clear the initial commit: the
+    # percentage-to-index scaling floors, so on a short trunk it cannot.
+    git-fake --seed 3 --trunk 30 --merged 2 --branches 8 "$repo" > /dev/null
+
+    local -a chain
+    mapfile -t chain < <(trunk_chain "$repo")
+    local last=$((${#chain[@]} - 1))
+
+    local -A index=()
+    local i
+    for i in "${!chain[@]}"; do
+        index[${chain[i]}]=$i
+    done
+
+    local branch base pos
+    while IFS= read -r branch; do
+        base=$(git -C "$repo" merge-base main "$branch")
+        pos=${index[$base]}
+        assert [ -n "$pos" ]
+
+        # The documented floor, floored the same way the implementation floors it.
+        assert [ "$pos" -ge $((10 * last / 100)) ]
+
+        # An old fork keeps old dates: the branch never predates what it forked from.
+        assert [ "$(git -C "$repo" log --format='%at' "main..$branch" | tail -1)" \
+            -ge "$(git -C "$repo" log -1 --format='%at' "$base")" ]
+    done < <(active_branches "$repo")
+}
+
+@test "Topology: Branch names are built from the pools and are valid refs" {
+    load_pools
+
+    local repo="${BATS_TEST_TMPDIR}/names"
+    git-fake --seed 11 --trunk 4 --merged 6 --branches 12 "$repo" > /dev/null
+
+    # Merged branches are gone by now, so take their names off the bubbles.
+    local -a names
+    mapfile -t names < <(
+        active_branches "$repo"
+        git -C "$repo" log --merges --first-parent main --format='%s' \
+            | sed "s/^Merge branch '//; s/'$//"
+    )
+    assert_equal "${#names[@]}" 18
+
+    local name
+    for name in "${names[@]}"; do
+        assert_branch_name "$name"
+    done
+
+    assert_equal "$(printf '%s\n' "${names[@]}" | sort | uniq -d)" ""
+}
+
+@test "Topology: A repository with no branches at all is linear" {
+    local repo="${BATS_TEST_TMPDIR}/linear"
+
+    run git-fake --merged 0 --branches 0 --trunk 3 "$repo"
+    assert_success
+
+    assert_equal "$(git -C "$repo" rev-list --count main)" "3"
+    assert_equal "$(git -C "$repo" log --merges --oneline | wc -l)" "0"
+    assert_equal "$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads/)" "main"
+}
+
+################################################################################
+# Layout and safety
+
+@test "Layout & safety: The target holds only the working copy and its hidden remotes" {
+    run ls -A "$FIXTURE"
+    assert_success
+    assert_output "$(cat <<- EOF
+		.git
+		.remotes
+		EOF
+    )"
+
+    # No nested <target>/<target>, and the remote is reachable by absolute path.
+    assert [ ! -e "${FIXTURE}/$(basename "$FIXTURE")" ]
+    assert_regex "$(git -C "$FIXTURE" remote get-url origin)" "^${FIXTURE}/\.remotes/origin$"
+
+    run git -C "$FIXTURE" fetch origin
+    assert_success
+
+    # The bare remotes sit inside the working copy without dirtying it.
+    run git -C "$FIXTURE" status --porcelain
+    assert_output ""
+
+    run git -C "$FIXTURE" status --porcelain --ignored
+    assert_output "!! .remotes/"
+}
+
+@test "Layout & safety: A non-empty target is refused without --force, and overwritten with it" {
+    local target="${BATS_TEST_TMPDIR}/occupied"
+    mkdir -p "$target"
+    touch "$target/precious"
+
+    run git-fake --trunk 2 --merged 0 --branches 0 "$target"
+    assert_failure 9
+    assert_output --partial "exists and is not empty"
+    assert [ -e "$target/precious" ]
+
+    # The summary is printed before the filesystem is even inspected.
+    assert_line --regexp '^  trunk commits +2 '
+
+    run git-fake --trunk 2 --merged 0 --branches 0 --force "$target"
+    assert_success
+    assert [ ! -e "$target/precious" ]
+    assert_equal "$(git -C "$target" rev-list --count main)" "2"
+}
+
+@test "Layout & safety: --rm prints the graph, then leaves nothing behind" {
+    local target="${BATS_TEST_TMPDIR}/throwaway"
+
+    run git-fake --seed 1 --trunk 3 --merged 0 --branches 0 --rm "$target"
+    assert_success
+    assert_output --partial "initial commit"
+    assert_output --partial "Deleted"
+    assert [ ! -e "$target" ]
+}
+
+################################################################################
+# Completion
+
+# Drive the completion the way readline would: the words already on the line,
+# with the word being completed last (pass '' for an empty one).
+complete_line() {
+    source "${BATS_TEST_DIRNAME}"/../git-fake-completion.bash
+
+    # compopt is only valid inside a real completion; echoing it keeps the
+    # 'delegate to readline' branch observable.
+    compopt() { printf 'compopt %s\n' "$*"; }
+
+    COMP_WORDS=("${BATS_TEST_DIRNAME}/../git-fake" "$@")
+    COMP_CWORD=$#
+    COMPREPLY=()
+
+    _git_fake
+    if ((${#COMPREPLY[@]})); then
+        printf '%s\n' "${COMPREPLY[@]}"
+    fi
+}
+
+@test "Completion: Every option is offered on a bare dash" {
+    run complete_line --
+    assert_success
+    assert_line "--preset"
+    assert_line "--base-branch"
+    assert_line "--trunk"
+    assert_line "--merged"
+    assert_line "--branches"
+    assert_line "--commits-per-branch"
+    assert_line "--seed"
+    assert_line "--start-date"
+    assert_line "--force"
+    assert_line "--rm"
+    assert_line "--list-presets"
+    assert_line "--usage"
+
+    run complete_line --tr
+    assert_output "--trunk"
+}
+
+@test "Completion: A spent option retires along with its aliases" {
+    run complete_line --trunk 8 --
+    refute_line "--trunk"
+    assert_line "--merged"
+
+    run complete_line -b 3 -
+    refute_line "-b"
+    refute_line "--branches"
+    assert_line "-c"
+
+    run complete_line --branches 3 -
+    refute_line "-b"
+    refute_line "--branches"
+}
+
+@test "Completion: Presets are completed from the script itself" {
+    run complete_line --preset ''
+    assert_output "$(git-fake --list-presets)"
+
+    run complete_line -p si
+    assert_output "simple"
+}
+
+@test "Completion: Options taking a value offer nothing" {
+    local opt
+    for opt in --trunk --merged --branches --commits-per-branch --seed \
+        --start-date --base-branch; do
+        run complete_line "$opt" ''
+        assert_output ""
+    done
+}
+
+@test "Completion: Directories are offered for the target, but only until one is given" {
+    run complete_line ''
+    assert_output "compopt -o dirnames"
+
+    run complete_line --seed 42 ''
+    assert_output "compopt -o dirnames"
+
+    run complete_line /tmp/demo ''
+    assert_output ""
+
+    # Options stay available after the target.
+    run complete_line /tmp/demo -
+    assert_line "--trunk"
+}

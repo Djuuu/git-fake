@@ -1,0 +1,11 @@
+[init]
+    defaultBranch = main
+
+# Deliberately distinctive: git-fake must never let this identity reach a
+# commit, and a test asserts exactly that.
+[user]
+    email = real.user@invalid.test
+    name = Real User
+
+[commit]
+    gpgsign = false

@@ -279,6 +279,33 @@ The positional target is handed to readline itself with `compopt -o dirnames`
 Registering the compspec on the bare name covers `./git-fake` too —
 bash retries it on the portion after the final slash.
 
+## Testing
+
+`test/git-fake.bats` asserts **structural invariants, never literal generated output.**
+Pools are lifted out of the script with `sed` and compared against,
+so adding a noun or a verb never touches the tests:
+
+```bash
+eval "$(sed -n '/^GIT_FAKE_[A-Z_]*=(/,/^)/p' "${BATS_TEST_DIRNAME}"/../git-fake)"
+```
+
+Sourcing the script instead would run `main()`.
+
+Determinism is checked by diffing two same-seed runs of the current script against each other,
+never against a stored expectation and never against what a seed used to produce —
+consistent with `--seed` promising topology, names, authors and messages, within one version, and not SHAs.
+A change that shifts the RNG stream is a normal change, so no test may be written in a way that such a shift breaks.
+
+`test/.gitconfig` is installed as `GIT_CONFIG_GLOBAL` for the whole run,
+with `GIT_CONFIG_SYSTEM=/dev/null` alongside it, so no developer's real configuration can reach a fixture.
+Its identity is deliberately distinctive (`Real User <real.user@invalid.test>`),
+and a test asserts it never reaches a commit — the pool-identity guarantee is worth an explicit tripwire,
+since a regression there would leak the user's real name into every generated repo.
+
+The read-only structural tests share one fixture repository built in `setup_file()`;
+`setup_file()` also unsets `FORCE_COLOR`/`NO_COLOR`, which `has_colors()` keys off —
+a stray one would put escape sequences in every `$output`.
+
 ## Conventions
 
 House style, shared with git-context-graph and git-mr:

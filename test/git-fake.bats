@@ -777,3 +777,13 @@ complete_line() {
     run complete_line /tmp/demo -
     assert_line "--trunk"
 }
+
+@test "Completion: A value split on ':' still counts as one word" {
+    # Readline breaks an unquoted '09:00' into '09' ':' '00'.
+    run complete_line --start-date 09 : 00 ''
+    assert_output "compopt -o dirnames"
+
+    # Typing right after the colon: still inside the value.
+    run complete_line --start-date 09 : ''
+    assert_output ""
+}

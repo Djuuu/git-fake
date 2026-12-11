@@ -66,6 +66,12 @@ _git_fake() {
     local -A used=()
     for ((i = 1; i < COMP_CWORD; i++)); do
         word=${COMP_WORDS[i]}
+        # ':' is in COMP_WORDBREAKS, so an unquoted '09:00' arrives as
+        # '09' ':' '00': a lone ':' and the word after it belong to the value.
+        if [[ $word == : ]]; then
+            ((i + 1 < COMP_CWORD)) && ((i++))
+            continue
+        fi
         if [[ $word == -* ]]; then
             used[$word]=1
             _git_fake_takes_value "$word" && ((i++))
@@ -73,6 +79,9 @@ _git_fake() {
             target_seen=1
         fi
     done
+
+    # Mid-value, right after a split ':' -- nothing sensible to offer.
+    [[ $prev == : ]] && return
 
     # Value position. Only --preset has a real answer; suggesting numbers or a
     # date would insert a wrong value on any unique prefix match.

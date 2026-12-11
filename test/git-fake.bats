@@ -124,7 +124,8 @@ assert_branch_name() {
     assert_success
 
     # A collision suffix ('-2') is appended after the pools have had their say.
-    rest=${name%-[0-9]}
+    rest=$name
+    [[ $name =~ ^(.*)-[0-9]+$ ]] && rest=${BASH_REMATCH[1]}
 
     kind=${rest%%/*}
     rest=${rest#*/}
@@ -206,6 +207,29 @@ assert_branch_name() {
     assert_failure 9
     assert_output --partial "--diverge must be a non-negative integer"
 
+    # Bash arithmetic reads a leading zero as octal, where '08' is invalid.
+    run git-fake --trunk 08 "$target"
+    assert_failure 9
+    assert_output --partial "--trunk must be a non-negative integer"
+
+    run git-fake --diverge 09 "$target"
+    assert_failure 9
+    assert_output --partial "--diverge must be a non-negative integer"
+
+    run git-fake --seed 08 "$target"
+    assert_failure 9
+    assert_output --partial "--seed must be a non-negative integer"
+
+    run git-fake --base-branch "not valid" "$target"
+    assert_failure 9
+    assert_output --partial "--base-branch must be a valid branch name"
+
+    # Generated branches live under '<kind>/'; the trunk cannot sit there too.
+    load_pools
+    run git-fake --base-branch "${GIT_FAKE_BRANCH_KINDS[0]}" "$target"
+    assert_failure 9
+    assert_output --partial "--base-branch cannot live under"
+
     run git-fake --seed later "$target"
     assert_failure 9
     assert_output --partial "--seed must be a non-negative integer"
@@ -248,8 +272,13 @@ assert_branch_name() {
 # Determinism
 
 @test "Determinism: The same seed reproduces the same repository" {
-    git-fake --seed 7 --trunk 6 --merged 2 --branches 3 "${BATS_TEST_TMPDIR}/a" > /dev/null
-    git-fake --seed 7 --trunk 6 --merged 2 --branches 3 "${BATS_TEST_TMPDIR}/b" > /dev/null
+    # graph() decorates with every remote ref, so --diverge gaps and the
+    # secondary remotes' contents are compared along with the topology.
+    local repo
+    for repo in a b; do
+        git-fake --seed 7 --trunk 6 --merged 2 --branches 3 --diverge 2 \
+            --remotes origin,upstream,fork "${BATS_TEST_TMPDIR}/$repo" > /dev/null
+    done
 
     assert_equal "$(graph "${BATS_TEST_TMPDIR}/a")" "$(graph "${BATS_TEST_TMPDIR}/b")"
 }
@@ -607,21 +636,38 @@ assert_branch_name() {
 
 @test "Layout & safety: A non-empty target is refused without --force, and overwritten with it" {
     local target="${BATS_TEST_TMPDIR}/occupied"
-    mkdir -p "$target"
-    touch "$target/precious"
+    git-fake --trunk 3 --merged 0 --branches 0 "$target" > /dev/null
+    touch "$target/leftover"
 
     run git-fake --trunk 2 --merged 0 --branches 0 "$target"
     assert_failure 9
     assert_output --partial "exists and is not empty"
-    assert [ -e "$target/precious" ]
+    assert [ -e "$target/leftover" ]
 
     # The summary is printed before the filesystem is even inspected.
     assert_line --regexp '^  trunk commits +2 '
 
     run git-fake --trunk 2 --merged 0 --branches 0 --force "$target"
     assert_success
-    assert [ ! -e "$target/precious" ]
+    assert [ ! -e "$target/leftover" ]
     assert_equal "$(git -C "$target" rev-list --count main)" "2"
+}
+
+@test "Layout & safety: --force never wipes a directory git-fake did not generate" {
+    local target="${BATS_TEST_TMPDIR}/foreign"
+    mkdir -p "$target"
+    touch "$target/precious"
+
+    run git-fake --trunk 2 --merged 0 --branches 0 --force "$target"
+    assert_failure 9
+    assert_output --partial "is not a git-fake repository"
+    assert [ -e "$target/precious" ]
+
+    # Nor a repository of someone else's, however git-like it looks.
+    git init -q "$target"
+    run git-fake --trunk 2 --merged 0 --branches 0 --force "$target"
+    assert_failure 9
+    assert [ -e "$target/precious" ]
 }
 
 @test "Layout & safety: --rm prints the graph, then leaves nothing behind" {

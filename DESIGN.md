@@ -6,7 +6,9 @@
 and a configurable branch/merge topology.
 
 Commits are empty (`--allow-empty`) — the topology and metadata are the product, file content is irrelevant.
-Pure bash + git, no other dependencies.
+Bash and git, plus the usual coreutils.
+The floors are bash 4.3 (`local -n` namerefs), git 2.28 (`init -b`) and GNU `date -d`,
+the last of which rules out a stock macOS.
 
 ## Architecture at a glance
 
@@ -47,8 +49,14 @@ Knobs: `--base-branch`,
 `--merged` (branches merged back with `--no-ff`, then deleted),
 `--branches` (active/unmerged),
 `--commits-per-branch` (max K; each branch draws `1..K`),
+`--remotes`, `--diverge`,
 `--seed`, `--start-date`.
 Behavioral flags: `--force`, `--rm`.
+
+Numeric knobs reject leading zeros: bash arithmetic would read `08` as invalid octal,
+which crashes some paths and silently zeroes others.
+`--base-branch` is checked with `git check-ref-format --branch` up front,
+and refused under a branch kind (`fix`, `fix/…`), whose ref directory generated names would collide with.
 
 > [!WARNING]  
 > Every 2-argument option must call `require_value "$@"` before `shift 2`.
@@ -164,7 +172,7 @@ This keeps the user's real name and email out of demo repos and works even where
 Merges go through `git_dated` too — otherwise the merge commit would take today's date and break the clock.
 
 `tick`/`jump` ranges are internal defaults, not CLI knobs.
-Their `min`/`max` parameters exist because the names document the intervals (hence the `SC2120` pragma),
+Their `min`/`max` parameters exist because the names document the intervals,
 though every caller uses the defaults.
 
 An unparseable `--start-date` fails with `ERR_USER` rather than silently falling back to "now":
@@ -295,6 +303,9 @@ Destructive operations are scoped to the target directory and nothing else:
 
 - `--force` — `rm -rf` the target before generating.
   Without it, a non-empty target is refused with `ERR_USER`.
+  With it, the target must still look like an earlier run's output
+  (a `.git` plus the `*` in `.remotes/.gitignore`), or it is refused too:
+  a typo'd `git-fake ~ --force` must not cost a home directory.
 - `--rm` — after printing the graph,
   `cd` back to the starting directory (so we are not deleting our own cwd),
   then `rm -rf --preserve-root` the target.
@@ -381,10 +392,6 @@ named exit codes at the bottom of the file.
 `error()` is `echolor "$1" red >&2`.
 Color follows the usual conventions — enabled only when stdout is a terminal,
 with `NO_COLOR` and `FORCE_COLOR` honored.
-
-shellcheck pragmas are needed in two places:
-`SC2034` per pool (each is reached by name through `pick()`'s nameref, which shellcheck cannot follow)
-and `SC2120` on `tick`/`jump` (documented-but-unused parameters).
 
 ```bash
 ERR_USER=9      # bad args / refusing to clobber a non-empty target

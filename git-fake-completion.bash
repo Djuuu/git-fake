@@ -7,13 +7,12 @@
 # or system-wide:
 #     cp git-fake-completion.bash /etc/bash_completion.d/git-fake
 #
-# No dependency on the bash-completion package. Bash 4+, like git-fake itself.
+# No dependency on the bash-completion package. Bash 4+.
 
 ##  Option table  #############################################################
 
 # Aliases of the same knob share a line, so a spent option retires its aliases
 # with it -- offering '--branches' after '-b' would be a lie.
-# shellcheck disable=SC2034  # read through a nameref-free loop in _git_fake
 _GIT_FAKE_OPTION_GROUPS=(
     "-p --preset"
     "--base-branch"

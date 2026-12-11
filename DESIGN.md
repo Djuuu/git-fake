@@ -105,7 +105,7 @@ Without it every branch is published at its tip and `git status` is always clean
 (committed, not pushed), **behind** publishes the tip and rewinds the local ref (pushed by someone else, not pulled).
 `pick_gap` draws a signed gap uniformly over `-N..+N`, so one branch in `2N+1` stays level.
 
-Secondary remotes drift too, but only ever **backwards**: `push_lagging` publishes `$ref~k` for a per-remote `k`,
+Secondary remotes drift too, but only ever **backwards**: `lagging_refspec` publishes `$ref~k` for a per-remote `k`,
 so `upstream` and `fork` trail the working copy — and each other — by different amounts.
 Only the first remote gets a *signed* gap, since only it carries tracking and only tracking gives "ahead"/"behind" a meaning.
 
@@ -131,7 +131,7 @@ Landing exactly on the fork point is what that last `- 1` excludes: it would dra
 > the moment the trunk is rewound, inflating every span taken afterwards by exactly the commits the trunk just dropped.
 > That is enough to push a branch clean off its own history and onto a trunk commit.
 > The base is a fixed SHA, so the span stays correct however the refs move around it —
-> which is also what lets `push_lagging` measure again, later, and get the *remaining* span after a rewind.
+> which is also what lets `lagging_refspec` measure again, later, and get the *remaining* span after a rewind.
 
 `rewind_branch` uses `git update-ref`, not `reset --hard` or `branch -f`, so it need not care which branch is checked out.
 That is safe only because every commit here is empty:

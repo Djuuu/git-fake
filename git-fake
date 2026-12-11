@@ -557,8 +557,13 @@ rewind_branch() {
     git update-ref "refs/heads/$1" "refs/heads/$1~$2" || exit "$ERR_GIT"
 }
 
+# One push for every branch: each 'git push' spawns a pack exchange, the
+# slowest step of a run. Rewinds wait until after it, since the push reads the
+# local tips; deferring them changes no gap, each being measured from the
+# branch's own captured base.
 push_all_to() {
-    local remote=$1 ref gap src
+    local remote=$1 ref gap src i
+    local -a refs=() gaps=() refspecs=()
     while IFS= read -r ref; do
         pick_gap "$ref"
         gap=$REPLY
@@ -566,25 +571,32 @@ push_all_to() {
         # Ahead: publish an older commit and keep the tip local.
         src="refs/heads/$ref"
         ((gap > 0)) && src="$src~$gap"
-        git push -q "$remote" "$src:refs/heads/$ref" || exit "$ERR_GIT"
 
+        refs+=("$ref")
+        gaps+=("$gap")
+        refspecs+=("$src:refs/heads/$ref")
+    done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
+
+    git push -q "$remote" "${refspecs[@]}" || exit "$ERR_GIT"
+
+    for i in "${!refs[@]}"; do
         # Local branches track their remote counterpart, as clones would.
         # Set explicitly rather than with 'push -u', which keys off the source
         # ref -- and that is not a branch when we publish $ref~N.
-        git branch -q --set-upstream-to="$remote/$ref" "$ref" || exit "$ERR_GIT"
+        git branch -q --set-upstream-to="$remote/${refs[i]}" "${refs[i]}" || exit "$ERR_GIT"
 
         # Behind: the tip is published, the local branch falls back from it.
-        ((gap < 0)) && rewind_branch "$ref" "$((-gap))"
-    done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
+        ((gaps[i] < 0)) && rewind_branch "${refs[i]}" "$((-gaps[i]))"
+    done
 }
 
-# Publish $2 on $1 a few commits short of where the working copy holds it, so
-# each secondary trails on its own. Only ever behind: a remote carrying commits
-# the working copy lacks would be true divergence, which nothing here creates.
-# The span is measured now, after any rewind, so the lag stacks on top of it
-# without either one reaching past the branch's own history.
-push_lagging() {
-    local remote=$1 ref=$2 lag=0 src="refs/heads/$2"
+# Refspec publishing $1 a few commits short of where the working copy holds it,
+# so each secondary trails on its own. Only ever behind: a remote carrying
+# commits the working copy lacks would be true divergence, which nothing here
+# creates. The span is measured now, after any rewind, so the lag stacks on top
+# of it without either one reaching past the branch's own history.
+lagging_refspec() {
+    local ref=$1 lag=0 src="refs/heads/$1"
 
     if ((GIT_FAKE_DIVERGE)); then
         pick_span "$ref"
@@ -592,7 +604,7 @@ push_lagging() {
     fi
 
     ((lag > 0)) && src="$src~$lag"
-    git push -q "$remote" "$src:refs/heads/$ref" || exit "$ERR_GIT"
+    REPLY="$src:refs/heads/$ref"
 }
 
 # Secondary remotes hold the trunk plus a coin-flipped subset of the active
@@ -601,12 +613,18 @@ push_lagging() {
 # Landing nothing but the trunk is a legitimate outcome, not a bug.
 push_subset_to() {
     local remote=$1 ref
-    push_lagging "$remote" "$GIT_FAKE_BASE_BRANCH"
+    local -a refspecs=()
+
+    lagging_refspec "$GIT_FAKE_BASE_BRANCH"
+    refspecs+=("$REPLY")
 
     for ref in "${GIT_FAKE_ACTIVE_BRANCHES[@]}"; do
         ((RANDOM % 2)) || continue
-        push_lagging "$remote" "$ref"
+        lagging_refspec "$ref"
+        refspecs+=("$REPLY")
     done
+
+    git push -q "$remote" "${refspecs[@]}" || exit "$ERR_GIT"
 }
 
 ##  Generation engine  ########################################################

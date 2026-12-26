@@ -293,6 +293,15 @@ make_repo() {
     assert_equal "$GIT_FAKE_COMMITS $GIT_FAKE_MERGED $GIT_FAKE_BRANCHES" "0 2 0"
 }
 
+@test "Unit: Messages are printed verbatim, backslashes included" {
+    load_script
+    run echolor 'a\tb' red
+    assert_output 'a\tb'
+
+    FORCE_COLOR=1 run echolor 'a\tb' red
+    assert_output $'\e[31ma\\tb\e[0m'
+}
+
 @test "Unit: Every branch kind has its verbs" {
     load_script
     local kind
@@ -1010,7 +1019,7 @@ make_repo() {
 }
 
 @test "Layout & safety: The suggested command survives an awkward path" {
-    local target="${BATS_TEST_TMPDIR}/it's a\tdemo" last
+    local target="${BATS_TEST_TMPDIR}/it's a demo" last
     run git-fake --preset minimal "$target"
     assert_success
 

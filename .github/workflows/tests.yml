@@ -1,0 +1,66 @@
+name: Tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'LICENSE'
+      - '*.md'
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'LICENSE'
+      - '*.md'
+
+permissions:
+  contents: read
+
+jobs:
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+      - name: Run ShellCheck
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y shellcheck
+          LC_ALL=C.UTF-8 shellcheck git-fake git-fake-completion.bash
+
+  test:
+    name: Test
+    strategy:
+      matrix:
+        os:
+          - ubuntu-26.04
+          - ubuntu-24.04
+          - windows-2025
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Show versions
+        run: |
+          bash --version
+          git --version
+
+      - name: Setup BATS
+        uses: bats-core/bats-action@4.0.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          support-install: false # submodule
+          assert-install: false # submodule
+          detik-install: false # unused
+          file-install: false # unused
+
+      - name: Check out code
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Run tests on ${{ matrix.os }}
+        shell: bash
+        run: bats --print-output-on-failure --formatter tap test/git-fake.bats

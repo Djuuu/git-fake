@@ -153,6 +153,7 @@ assert_branch_name() {
     run git-fake --list-presets
     assert_success
     assert_line "simple"
+    assert_line "minimal"
     assert_line "multi-remote"
 }
 
@@ -587,6 +588,19 @@ assert_branch_name() {
     assert_equal "$(git -C "$repo" rev-list --count main)" "3"
     assert_equal "$(git -C "$repo" log --merges --oneline | wc -l)" "0"
     assert_equal "$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads/)" "main"
+}
+
+@test "Topology: The minimal preset holds just the initial commit" {
+    local repo="${BATS_TEST_TMPDIR}/minimal"
+
+    git-fake --preset minimal "$repo"
+    assert_equal "$(git -C "$repo" rev-list --all --count)" "1"
+    assert_equal "$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads/)" "main"
+    assert_equal "$(remote_branches "$repo" origin)" "main"
+
+    # A preset only fills in what the command line left unset.
+    git-fake --preset minimal --trunk 3 --force "$repo"
+    assert_equal "$(git -C "$repo" rev-list --all --count)" "3"
 }
 
 ################################################################################

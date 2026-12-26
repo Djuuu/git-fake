@@ -204,6 +204,7 @@ ${b}ADDING TO AN EXISTING REPOSITORY${r}
 ${b}EXAMPLES${r}
     git-fake
     git-fake --seed 42 /tmp/demo
+    git-fake --preset minimal /tmp/demo
     git-fake --trunk 8 --merged 3 --branches 4 -c 5 /tmp/demo --force
     git-fake --trunk 12 --merged 3 --rm /tmp/scratch
     git-fake --remotes origin,upstream,fork /tmp/demo
@@ -882,6 +883,13 @@ add_to_repo() {
 # The baseline as is: every value comes from apply_baseline_defaults.
 preset_simple() {
     :
+}
+
+# Just the initial commit: a blank slate to build on with 'git-fake add'.
+preset_minimal() {
+    : "${GIT_FAKE_TRUNK:=1}"
+    : "${GIT_FAKE_MERGED:=0}"
+    : "${GIT_FAKE_BRANCHES:=0}"
 }
 
 # Enough active branches for the subsets to differ visibly from one another;

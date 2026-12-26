@@ -331,6 +331,35 @@ make_repo() {
     assert_output --partial "pool 'GIT_FAKE_NO_SUCH_POOL' is empty or missing"
 }
 
+@test "Unit: Commit subjects suit their type" {
+    load_script
+    local i type pool
+    for ((i = 0; i < 300; i++)); do
+        random_message
+        type=${REPLY%%: *}
+        assert_in_pool "$type" GIT_FAKE_TYPES
+        case ${type%%(*} in
+            feat | fix | chore)
+                pool=${type%%(*}
+                pool=GIT_FAKE_SUBJECTS_${pool^^}
+                ;;
+            *) pool=GIT_FAKE_SUBJECTS ;;
+        esac
+        assert_in_pool "${REPLY#*: }" "$pool"
+    done
+}
+
+@test "Unit: A commit message cannot say its type twice, like 'fix: fix the typo'" {
+    load_script
+    local type subject
+    for type in feat fix chore; do
+        local -n pool="GIT_FAKE_SUBJECTS_${type^^}"
+        for subject in "${pool[@]}"; do
+            [[ $subject != "$type "* ]] || fail "'$type: $subject' stutters"
+        done
+    done
+}
+
 @test "Unit: Branch names are built from the pools, valid and unique" {
     load_script
     local i

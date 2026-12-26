@@ -218,9 +218,13 @@ pick() {
 
 ### Pools
 
-- `GIT_FAKE_TYPES` × `GIT_FAKE_SUBJECTS` → commit messages,
-  conventional-commit style with the scope embedded in the type token (`fix(parser)`),
-  paired with type-agnostic funny subjects.
+- `GIT_FAKE_TYPES` × a subject pool → commit messages,
+  conventional-commit style with the scope embedded in the type token (`fix(parser)`).
+  The draw is uniform over tokens, so the more scopes a type has, the more often it comes up:
+  `feat`, `fix` and `chore` dominate, as they do in real histories.
+- **Subjects suit the type** for those three, in `GIT_FAKE_SUBJECTS_FEAT`, `_FIX` and `_CHORE`,
+  whatever the scope — no `feat(ui): bump the dependency`.
+  The rarer types share `GIT_FAKE_SUBJECTS`, rather than each needing a pool large enough not to repeat itself.
 - `GIT_FAKE_AUTHORS` — `"Name|email"` entries.
   The first is the maintainer.
 - Branch names are `{kind}/{verb}-{noun}[-{tail}]`,
@@ -237,6 +241,7 @@ pick() {
   `pick()`'s guard catches a missing one with `ERR_INTERNAL`.
 
 Pool content is de-conflicted: no verb repeats its own kind (`fix/fix-parser` stutters),
+no subject starts with its own type (`fix: fix the typo`),
 and no tail repeats a verb or a noun.
 
 ## Topology generation

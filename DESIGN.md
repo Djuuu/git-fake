@@ -409,14 +409,24 @@ bash retries it on the portion after the final slash.
 ## Testing
 
 `test/git-fake.bats` asserts **structural invariants, never literal generated output.**
-Pools are lifted out of the script with `sed` and compared against,
+Pools are read by sourcing the script and compared against,
 so adding a noun or a verb never touches the tests:
 
 ```bash
-eval "$(sed -n '/^GIT_FAKE_[A-Z_]*=(/,/^)/p' "${BATS_TEST_DIRNAME}"/../git-fake)"
+source "${BATS_TEST_DIRNAME}"/../git-fake
+unset -f git    # the script's wrapper, which would shadow the real one
 ```
 
-Sourcing the script instead would run `main()`.
+A guard above the final `main "$@"` returns when the script is sourced.
+It compares `BASH_SOURCE` with `$0` rather than checking the file name, which a symlink would defeat.
+
+Top-level arrays are declared with `declare -g`, so that a helper such as `load_script` can do the sourcing:
+a plain `declare` would make them local to it, and gone when it returns.
+
+The **`Unit`** section comes first and calls functions directly, sourced by `load_script`.
+It is where edge cases belong: every bad `--remotes` list, or a property of a random draw,
+checked over hundreds of draws without generating a repository.
+The other sections run the script for real, and need only one case per check to prove it is wired in.
 
 Determinism is checked by diffing two same-seed runs of the current script against each other,
 never against a stored expectation and never against what a seed used to produce —

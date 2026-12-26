@@ -97,11 +97,13 @@ trunk_chain() {
     git -C "$1" rev-list --first-parent --reverse main
 }
 
-# git-fake runs main() when sourced, so lift the pool declarations out of it
-# instead. Assertions then follow pool edits automatically, rather than
-# freezing today's nouns and verbs into the test file.
-load_pools() {
-    eval "$(sed -n '/^GIT_FAKE_[A-Z_]*=(/,/^)/p' "${BATS_TEST_DIRNAME}"/../git-fake)"
+# Bring in git-fake's functions, to unit-test them, and its pools: assertions
+# then follow pool edits automatically, rather than freezing today's nouns and
+# verbs into the test file.
+# Its git() wrapper is dropped, so that tests keep calling the real git.
+load_script() {
+    source "${BATS_TEST_DIRNAME}"/../git-fake
+    unset -f git
 }
 
 assert_in_pool() {
@@ -144,6 +146,348 @@ assert_branch_name() {
         fi
     done
     fail "No pool noun begins '$rest' (branch '$name')"
+}
+
+# A repository of the user's own: real identity, a file, a commit in the past.
+make_repo() {
+    git init -q "$1"
+    echo content > "$1/file"
+    git -C "$1" add file
+    GIT_AUTHOR_DATE="2024-03-01T12:00:00Z" GIT_COMMITTER_DATE="2024-03-01T12:00:00Z" \
+        git -C "$1" commit -q -m "real work"
+}
+
+################################################################################
+# Unit
+#
+# Functions called directly, for what is slow or down to luck to reach through
+# a whole run. bats runs tests under errexit, unlike git-fake: a function whose
+# early 'return' carries a non-zero status needs a '|| true'.
+
+@test "Unit: Numbers are whole, and never have a leading zero" {
+    load_script
+    local value
+    for value in 0 7 10 42; do
+        run is_uint "$value"
+        assert_success
+    done
+    # Bash arithmetic reads a leading zero as octal, where '08' is invalid.
+    for value in "" 08 00 -1 +1 1.5 abc "1 2" " 1"; do
+        run is_uint "$value"
+        assert_failure
+    done
+}
+
+@test "Unit: Every numeric knob is validated" {
+    load_script
+    apply_baseline_defaults
+
+    local knob option
+    for knob in TRUNK MERGED BRANCHES COMMITS_PER_BRANCH DIVERGE SEED; do
+        option=${knob,,}
+        option=--${option//_/-}
+        local -n variable="GIT_FAKE_$knob"
+        local valid=$variable
+        variable=08
+        run validate_args
+        assert_failure 9
+        assert_output --partial "$option must be a non-negative integer"
+        variable=$valid  # the next knob starts from valid values
+    done
+
+    GIT_FAKE_TRUNK=0 run validate_args
+    assert_failure 9
+    assert_output --partial "--trunk must be at least 1"
+
+    GIT_FAKE_COMMITS_PER_BRANCH=0 run validate_args
+    assert_failure 9
+    assert_output --partial "--commits-per-branch must be at least 1"
+
+    run validate_args
+    assert_success
+}
+
+@test "Unit: The base branch is a valid name, clear of the generated ones" {
+    load_script
+    local name
+    for name in main develop release/1.0 fixes; do
+        GIT_FAKE_BASE_BRANCH=$name
+        run validate_base_branch
+        assert_success
+    done
+
+    for name in "not valid" "-x" "a..b" "a/"; do
+        GIT_FAKE_BASE_BRANCH=$name
+        run validate_base_branch
+        assert_failure 9
+        assert_output --partial "--base-branch must be a valid branch name"
+    done
+
+    # Generated branches live under '<kind>/'; the trunk cannot sit there too.
+    local kind
+    for kind in "${GIT_FAKE_BRANCH_KINDS[@]}"; do
+        for name in "$kind" "$kind/mine"; do
+            GIT_FAKE_BASE_BRANCH=$name
+            run validate_base_branch
+            assert_failure 9
+            assert_output --partial "--base-branch cannot live under '$kind/'"
+        done
+    done
+}
+
+@test "Unit: Remotes are a list of distinct names, or none" {
+    load_script
+    GIT_FAKE_DIVERGE=0
+
+    GIT_FAKE_REMOTES=origin,my-fork,up.stream_2
+    validate_remotes
+    assert_equal "${GIT_FAKE_REMOTE_LIST[*]}" "origin my-fork up.stream_2"
+
+    GIT_FAKE_REMOTES=none
+    validate_remotes
+    assert_equal "${#GIT_FAKE_REMOTE_LIST[@]}" "0"
+
+    GIT_FAKE_DIVERGE=2
+    run validate_remotes
+    assert_failure 9
+    assert_output --partial "--diverge needs a remote"
+    GIT_FAKE_DIVERGE=0
+
+    # 'read -a' drops a single trailing empty field, so 'a,' is the one that
+    # would slip through a name-by-name check.
+    for GIT_FAKE_REMOTES in "a,,b" "a," ",a" "," "bad/name" ".hidden" "-x" "a b"; do
+        run validate_remotes
+        assert_failure 9
+        assert_output --partial "--remotes must be comma-separated remote names"
+    done
+
+    GIT_FAKE_REMOTES=origin,fork,origin
+    run validate_remotes
+    assert_failure 9
+    assert_output --partial "duplicate remote name 'origin'"
+
+    for GIT_FAKE_REMOTES in origin,none none,origin; do
+        run validate_remotes
+        assert_failure 9
+        assert_output --partial "'none' cannot be combined"
+    done
+}
+
+@test "Unit: Explicit values win over the preset, and the preset over the defaults" {
+    load_script
+    GIT_FAKE_TRUNK=9
+    preset_minimal
+    apply_baseline_defaults
+    assert_equal "$GIT_FAKE_TRUNK" "9"
+    assert_equal "$GIT_FAKE_BRANCHES" "0"
+    assert_equal "$GIT_FAKE_REMOTES" "origin"
+}
+
+@test "Unit: 'add' defaults to a lone commit, unless something else is asked for" {
+    load_script
+    apply_add_defaults
+    assert_equal "$GIT_FAKE_COMMITS $GIT_FAKE_MERGED $GIT_FAKE_BRANCHES" "1 0 0"
+
+    GIT_FAKE_COMMITS='' GIT_FAKE_MERGED=2 GIT_FAKE_BRANCHES=''
+    apply_add_defaults
+    assert_equal "$GIT_FAKE_COMMITS $GIT_FAKE_MERGED $GIT_FAKE_BRANCHES" "0 2 0"
+}
+
+@test "Unit: Every branch kind has its verbs" {
+    load_script
+    local kind
+    for kind in "${GIT_FAKE_BRANCH_KINDS[@]}"; do
+        # A kind without verbs would crash the run that draws it.
+        local -n pool="GIT_FAKE_VERBS_${kind^^}"
+        assert [ "${#pool[@]}" -gt 0 ]
+    done
+}
+
+# Branch names only: commit messages come from other pools.
+@test "Unit: A branch name cannot say the same thing twice, like 'fix/fix-login-login'" {
+    load_script
+    local kind word verbs=" "
+    for kind in "${GIT_FAKE_BRANCH_KINDS[@]}"; do
+        local -n pool="GIT_FAKE_VERBS_${kind^^}"
+        for word in "${pool[@]}"; do
+            assert_not_equal "$word" "$kind"
+        done
+        verbs+="${pool[*]} "
+    done
+
+    for word in "${GIT_FAKE_BRANCH_NOUNS[@]}"; do
+        [[ $verbs != *" $word "* ]] || fail "Noun '$word' is also a verb"
+    done
+    for word in "${GIT_FAKE_BRANCH_TAILS[@]}"; do
+        [[ "$verbs${GIT_FAKE_BRANCH_NOUNS[*]} " != *" $word "* ]] \
+            || fail "Tail '$word' is also a verb or a noun"
+    done
+}
+
+@test "Unit: Drawing from a missing pool is an internal error" {
+    load_script
+    run pick GIT_FAKE_NO_SUCH_POOL
+    assert_failure 11
+    assert_output --partial "pool 'GIT_FAKE_NO_SUCH_POOL' is empty or missing"
+}
+
+@test "Unit: Branch names are built from the pools, valid and unique" {
+    load_script
+    local i
+    local -A seen=()
+    for ((i = 0; i < 25; i++)); do
+        unique_branch_name
+        assert_branch_name "$REPLY"
+        [[ -z ${seen[$REPLY]:-} ]] || fail "'$REPLY' was drawn twice"
+        seen[$REPLY]=1
+    done
+
+    # The same draw again and again: numbered, not repeated.
+    local base
+    GIT_FAKE_USED_NAMES=()
+    RANDOM=1; unique_branch_name; base=$REPLY
+    RANDOM=1; unique_branch_name; assert_equal "$REPLY" "$base-2"
+    RANDOM=1; unique_branch_name; assert_equal "$REPLY" "$base-3"
+}
+
+@test "Unit: Generated names keep clear of existing branches" {
+    load_script
+    make_repo "${BATS_TEST_TMPDIR}/repo"
+    cd "${BATS_TEST_TMPDIR}/repo"
+
+    local -a kinds=("${GIT_FAKE_BRANCH_KINDS[@]}")
+    git branch "${kinds[0]}"
+    git branch "${kinds[1]}/a/b"
+    # Checked out but without commits, a branch has no ref to be listed by.
+    GIT_FAKE_BASE_BRANCH="${kinds[2]}"
+    reserve_branch_names
+
+    # A branch named after a kind blocks the whole '<kind>/' namespace, one
+    # merely living there does not.
+    assert_equal "${GIT_FAKE_BRANCH_KINDS[*]}" "${kinds[1]} ${kinds[*]:3}"
+
+    # A nested branch blocks its parent path along with its own name.
+    assert_equal "${GIT_FAKE_USED_NAMES["${kinds[1]}/a/b"]}" "1"
+    assert_equal "${GIT_FAKE_USED_NAMES["${kinds[1]}/a"]}" "1"
+    assert_equal "${GIT_FAKE_USED_NAMES["main"]}" "1"
+}
+
+@test "Unit: The clock only moves forward, within the requested range" {
+    load_script
+    local i step before
+    GIT_FAKE_NOW=1000
+    for step in tick jump; do
+        for ((i = 0; i < 25; i++)); do
+            before=$GIT_FAKE_NOW
+            "$step"
+            assert [ "$GIT_FAKE_NOW" -gt "$before" ]
+
+            before=$GIT_FAKE_NOW
+            "$step" 10 12
+            assert [ "$((GIT_FAKE_NOW - before))" -ge 10 ]
+            assert [ "$((GIT_FAKE_NOW - before))" -le 12 ]
+        done
+    done
+}
+
+@test "Unit: Fork points favor recent commits, and spare the first 10%" {
+    load_script
+    local length last i draws recent=0
+    # Two commits is the shortest trunk that can express the floor: rounding
+    # the scaled index down would put every non-tip fork on the initial commit.
+    for length in 1 2 5 11 101; do
+        last=$((length - 1))
+        # Each commit stands for its own index.
+        mapfile -t GIT_FAKE_MAIN_CHAIN < <(seq 0 "$last")
+        # The long chain has the rarest positions, hence the most draws.
+        draws=$((length == 101 ? 300 : 40))
+        for ((i = 0; i < draws; i++)); do
+            pick_fork_point
+            if ((REPLY * 10 < last || REPLY > last)); then
+                fail "Fork at $REPLY on a chain ending at $last"
+            fi
+            ((length == 101 && REPLY >= 75)) && recent=$((recent + 1))
+        done
+    done
+    # 70% of the draws are meant to land there: half leaves ample margin.
+    assert [ "$recent" -gt 150 ]
+}
+
+@test "Unit: --diverge never moves a branch past its own first commit" {
+    load_script
+    make_repo "${BATS_TEST_TMPDIR}/repo"
+    cd "${BATS_TEST_TMPDIR}/repo"
+    GIT_FAKE_BASE_BRANCH=main
+    git commit -q --allow-empty -m "second"
+    git commit -q --allow-empty -m "third"
+    git switch -q -c topic
+    local i
+    for i in 1 2 3 4 5; do git commit -q --allow-empty -m "topic $i"; done
+    capture_branch_bases
+
+    GIT_FAKE_DIVERGE=3
+    pick_span topic; assert_equal "$REPLY" "3"
+
+    # One short of the fork point for a branch, down to the root for the trunk.
+    GIT_FAKE_DIVERGE=10
+    pick_span topic; assert_equal "$REPLY" "4"
+    pick_span main; assert_equal "$REPLY" "2"
+
+    # Rewinding the trunk must not widen the span of what forks from it.
+    git update-ref refs/heads/main main~2
+    pick_span topic; assert_equal "$REPLY" "4"
+    pick_span main; assert_equal "$REPLY" "0"
+}
+
+@test "Unit: Gaps go both ways, up to the span" {
+    load_script
+    pick_span() { REPLY=2; }
+    local i
+    local -A seen=()
+    GIT_FAKE_DIVERGE=2
+    for ((i = 0; i < 100; i++)); do
+        pick_gap topic
+        seen[$REPLY]=1
+    done
+    assert_equal "$(printf '%s\n' "${!seen[@]}" | sort -n | xargs)" "-2 -1 0 1 2"
+
+    GIT_FAKE_DIVERGE=0
+    pick_gap topic || true
+    assert_equal "$REPLY" "0"
+}
+
+@test "Unit: Commits carry on with the branch's fake author, or the maintainer after a real one" {
+    load_script
+    local maintainer=${GIT_FAKE_AUTHORS[0]} other=${GIT_FAKE_AUTHORS[1]}
+    current_author() { printf '%s|%s' "$GIT_FAKE_AUTHOR_NAME" "$GIT_FAKE_AUTHOR_EMAIL"; }
+
+    # No commit yet.
+    resume_author || true
+    assert_equal "$(current_author)" "$maintainer"
+
+    make_repo "${BATS_TEST_TMPDIR}/repo"
+    cd "${BATS_TEST_TMPDIR}/repo"
+    GIT_FAKE_OLD_HEAD=$(git rev-parse HEAD)
+
+    git switch -q -c topic
+    set_author "$other"
+    GIT_FAKE_NOW=1700000000
+    git_dated commit -q --allow-empty -m "topic work"
+    resume_author
+    assert_equal "$(current_author)" "$other"
+
+    # A real person's commit on top of a fake author's work: the maintainer takes over.
+    git commit -q --allow-empty -m "real work on topic"
+    resume_author
+    assert_equal "$(current_author)" "$maintainer"
+
+    # The trunk's latest commit is now a merge signed by the topic's author, who
+    # must not sign what is added to the trunk next.
+    git switch -q main
+    set_author "$other"
+    git_dated merge -q --no-ff -m "Merge branch 'topic'" topic
+    resume_author
+    assert_equal "$(current_author)" "$maintainer"
 }
 
 ################################################################################
@@ -192,65 +536,22 @@ assert_branch_name() {
     assert_failure 9
     assert_output --partial "Option --seed requires a value"
 
-    run git-fake --trunk abc "$target"
-    assert_failure 9
-    assert_output --partial "--trunk must be a non-negative integer"
-
-    run git-fake --trunk 0 "$target"
-    assert_failure 9
-    assert_output --partial "--trunk must be at least 1"
-
-    run git-fake --commits-per-branch 0 "$target"
-    assert_failure 9
-    assert_output --partial "--commits-per-branch must be at least 1"
-
-    run git-fake --diverge two "$target"
-    assert_failure 9
-    assert_output --partial "--diverge must be a non-negative integer"
-
-    # Bash arithmetic reads a leading zero as octal, where '08' is invalid.
+    # One case per check, to prove each is wired in: see 'Unit' for the rest.
     run git-fake --trunk 08 "$target"
     assert_failure 9
     assert_output --partial "--trunk must be a non-negative integer"
-
-    run git-fake --diverge 09 "$target"
-    assert_failure 9
-    assert_output --partial "--diverge must be a non-negative integer"
-
-    run git-fake --seed 08 "$target"
-    assert_failure 9
-    assert_output --partial "--seed must be a non-negative integer"
 
     run git-fake --base-branch "not valid" "$target"
     assert_failure 9
     assert_output --partial "--base-branch must be a valid branch name"
 
-    # Generated branches live under '<kind>/'; the trunk cannot sit there too.
-    load_pools
-    run git-fake --base-branch "${GIT_FAKE_BRANCH_KINDS[0]}" "$target"
+    run git-fake --remotes "a," "$target"
     assert_failure 9
-    assert_output --partial "--base-branch cannot live under"
-
-    run git-fake --seed later "$target"
-    assert_failure 9
-    assert_output --partial "--seed must be a non-negative integer"
+    assert_output --partial "--remotes must be comma-separated remote names"
 
     run git-fake --start-date "the day before" "$target"
     assert_failure 9
     assert_output --partial "Invalid --start-date"
-
-    # 'read -a' drops a single trailing empty field, so 'a,' is the one that
-    # would slip through a name-by-name check.
-    local bad
-    for bad in "a,,b" "a," ",a" "bad/name" ".hidden"; do
-        run git-fake --remotes "$bad" "$target"
-        assert_failure 9
-        assert_output --partial "--remotes must be comma-separated remote names"
-    done
-
-    run git-fake --remotes origin,origin "$target"
-    assert_failure 9
-    assert_output --partial "duplicate remote name 'origin'"
 
     # The point of all of the above: none of it reached the filesystem.
     assert [ ! -e "$target" ]
@@ -267,19 +568,6 @@ assert_branch_name() {
     run git-fake --force --trunk 1 --merged 0 --branches 0 "$target"
     assert_success
     assert_line --regexp '^  seed +random'
-}
-
-@test "Arguments: --remotes none stands alone" {
-    local target="${BATS_TEST_TMPDIR}/never"
-
-    run git-fake --remotes origin,none "$target"
-    assert_failure 9
-    assert_output --partial "'none' cannot be combined"
-
-    run git-fake --remotes none --diverge 2 "$target"
-    assert_failure 9
-    assert_output --partial "--diverge needs a remote"
-    assert [ ! -e "$target" ]
 }
 
 ################################################################################
@@ -308,7 +596,7 @@ assert_branch_name() {
 # Identity and dates
 
 @test "Identity: Only pool identities ever reach a commit" {
-    load_pools
+    load_script
 
     local expected author
     for author in "${GIT_FAKE_AUTHORS[@]}"; do
@@ -345,7 +633,7 @@ assert_branch_name() {
 }
 
 @test "Identity: The trunk is the maintainer's work, and every branch has a single author" {
-    load_pools
+    load_script
 
     local trunk_authors
     trunk_authors=$(git -C "$FIXTURE" log --first-parent --no-merges main --format='%an' | sort -u)
@@ -401,11 +689,14 @@ assert_branch_name() {
 }
 
 @test "Topology: Merged branches are deleted, but their merge bubbles keep the name" {
+    load_script
+
     local subject name
     while IFS= read -r subject; do
         name=${subject#Merge branch \'}
         name=${name%\'}
         assert_not_equal "$name" "$subject"
+        assert_branch_name "$name"
 
         refute [ -n "$(git -C "$FIXTURE" for-each-ref "refs/heads/$name")" ]
         refute [ -n "$(git -C "$FIXTURE" for-each-ref "refs/remotes/origin/$name")" ]
@@ -424,24 +715,14 @@ assert_branch_name() {
     done < <(printf 'main\n'; active_branches "$FIXTURE")
 }
 
-@test "Topology: --diverge leaves branches ahead of or behind their upstream" {
+@test "Topology: --diverge leaves branches out of sync, on each remote separately" {
     # Several seeds, not one: whether the trunk itself lands ahead, behind or
     # level steers the rest of the run, and no single draw covers all three.
     # Nothing below asserts what any particular seed produced.
     # Branches outnumber the trunk's gap on purpose: the invariants only bite
     # when a branch forks inside the span the trunk itself was rewound over.
-    local seed repo
-    for seed in 1 2 3 4 5 6 7 8; do
-        repo="${BATS_TEST_TMPDIR}/diverge-$seed"
-        git-fake --seed "$seed" --trunk 6 --merged 2 --branches 6 --diverge 3 \
-            "$repo" > /dev/null
-        assert_diverge_bounds "$repo" 3
-    done
-}
-
-@test "Topology: --diverge lets every remote trail on its own" {
     local seed repo remote branch varied=0 trunk_all
-    for seed in 1 2 3 4 5 6; do
+    for seed in 1 2 3 4 5 6 7 8; do
         repo="${BATS_TEST_TMPDIR}/lag-$seed"
         git-fake --seed "$seed" --trunk 6 --merged 2 --branches 6 --diverge 3 \
             --remotes origin,upstream,fork "$repo" > /dev/null
@@ -479,18 +760,6 @@ assert_branch_name() {
     done
 
     assert [ "$varied" -eq 1 ]
-}
-
-@test "Topology: --diverge 0 leaves every branch level with its upstream" {
-    local repo="${BATS_TEST_TMPDIR}/level"
-    git-fake --seed 13 --trunk 6 --merged 2 --branches 5 --diverge 0 "$repo" > /dev/null
-
-    local branch
-    while IFS= read -r branch; do
-        assert_equal \
-            "$(git -C "$repo" rev-parse "$branch")" \
-            "$(git -C "$repo" rev-parse "origin/$branch")"
-    done < <(printf 'main\n'; active_branches "$repo")
 }
 
 @test "Topology: The first remote is complete, the others hold a subset of it" {
@@ -532,20 +801,7 @@ assert_branch_name() {
     done
 }
 
-@test "Topology: The same seed reproduces the same split" {
-    local remote
-    for remote in f g; do
-        git-fake --seed 21 --trunk 6 --merged 2 --branches 6 \
-            --remotes origin,upstream,fork "${BATS_TEST_TMPDIR}/$remote" > /dev/null
-    done
-
-    for remote in origin upstream fork; do
-        assert_equal "$(remote_branches "${BATS_TEST_TMPDIR}/f" "$remote")" \
-            "$(remote_branches "${BATS_TEST_TMPDIR}/g" "$remote")"
-    done
-}
-
-@test "Topology: Active branches fork above the floor and inherit their fork point's date" {
+@test "Topology: Active branches inherit their fork point's date" {
     local branch base
     while IFS= read -r branch; do
         base=$(git -C "$FIXTURE" merge-base main "$branch")
@@ -554,42 +810,6 @@ assert_branch_name() {
         assert [ "$(git -C "$FIXTURE" log --format='%at' "main..$branch" | tail -1)" \
             -ge "$(git -C "$FIXTURE" log -1 --format='%at' "$base")" ]
     done < <(active_branches "$FIXTURE")
-
-    # The floor, pinned at the shortest trunk that can express it: with two
-    # commits every weighted draw scales to the same index, so rounding down
-    # would put every non-tip fork on the initial commit and rounding up puts
-    # none there. A longer trunk hides the difference behind the arithmetic.
-    local repo="${BATS_TEST_TMPDIR}/shallow"
-    git-fake --seed 3 --trunk 2 --merged 0 --branches 8 "$repo" > /dev/null
-
-    local root
-    root=$(git -C "$repo" rev-list --max-parents=0 main)
-    while IFS= read -r branch; do
-        assert_not_equal "$(git -C "$repo" merge-base main "$branch")" "$root"
-    done < <(active_branches "$repo")
-}
-
-@test "Topology: Branch names are built from the pools and are valid refs" {
-    load_pools
-
-    local repo="${BATS_TEST_TMPDIR}/names"
-    git-fake --seed 11 --trunk 4 --merged 6 --branches 12 "$repo" > /dev/null
-
-    # Merged branches are gone by now, so take their names off the bubbles.
-    local -a names
-    mapfile -t names < <(
-        active_branches "$repo"
-        git -C "$repo" log --merges --first-parent main --format='%s' \
-            | sed "s/^Merge branch '//; s/'$//"
-    )
-    assert_equal "${#names[@]}" 18
-
-    local name
-    for name in "${names[@]}"; do
-        assert_branch_name "$name"
-    done
-
-    assert_equal "$(printf '%s\n' "${names[@]}" | sort | uniq -d)" ""
 }
 
 @test "Topology: A repository with no branches at all is linear" {
@@ -610,10 +830,6 @@ assert_branch_name() {
     assert_equal "$(git -C "$repo" rev-list --all --count)" "1"
     assert_equal "$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads/)" "main"
     assert_equal "$(remote_branches "$repo" origin)" "main"
-
-    # A preset only fills in what the command line left unset.
-    git-fake --preset minimal --trunk 3 --force "$repo"
-    assert_equal "$(git -C "$repo" rev-list --all --count)" "3"
 }
 
 @test "Topology: --remotes none leaves the repository without any remote" {
@@ -725,15 +941,6 @@ assert_branch_name() {
 ################################################################################
 # Add
 
-# A repository of the user's own: real identity, a file, a commit in the past.
-make_repo() {
-    git init -q "$1"
-    echo content > "$1/file"
-    git -C "$1" add file
-    GIT_AUTHOR_DATE="2024-03-01T12:00:00Z" GIT_COMMITTER_DATE="2024-03-01T12:00:00Z" \
-        git -C "$1" commit -q -m "real work"
-}
-
 @test "Add: Without options, one commit lands on the current branch" {
     local repo="${BATS_TEST_TMPDIR}/repo" old
     make_repo "$repo"
@@ -767,7 +974,7 @@ make_repo() {
     assert_equal "$(git -C "$repo" rev-list --count --merges "$old..main")" "2"
     assert_equal "$(active_branches "$repo" | wc -l)" "2"
 
-    load_pools
+    load_script
     while IFS= read -r branch; do
         assert_branch_name "$branch"
         assert_equal "$(git -C "$repo" merge-base main "$branch")" "$(git -C "$repo" rev-parse main)"
@@ -883,45 +1090,16 @@ make_repo() {
     assert_equal "$(active_branches "$repo-2" | wc -l)" "1"
 }
 
-@test "Add: Generated names keep clear of existing branches" {
-    local repo="${BATS_TEST_TMPDIR}/repo" kind count=6
-    make_repo "$repo"
-    load_pools
-    # A branch named after a kind blocks the whole '<kind>/' namespace. Leave
-    # a single kind usable, so any draw of another one would fail.
-    for kind in "${GIT_FAKE_BRANCH_KINDS[@]:1}"; do
-        git -C "$repo" branch "$kind"
-    done
-
-    run git-fake add --branches "$count" "$repo"
-    assert_success
-    assert_equal \
-        "$(git -C "$repo" for-each-ref --format='x' "refs/heads/${GIT_FAKE_BRANCH_KINDS[0]}/" | wc -l)" "$count"
-}
-
 @test "Add: Commits carry on with the current branch's author" {
     local repo="${BATS_TEST_TMPDIR}/repo"
     make_repo "$repo"
-    load_pools
-    local maintainer=${GIT_FAKE_AUTHORS[0]} other=${GIT_FAKE_AUTHORS[1]}
+    load_script
+    local other=${GIT_FAKE_AUTHORS[1]}
 
-    # After a real person's commit: the maintainer, never that person.
-    git-fake add --commits 2 "$repo"
-    assert_equal "$(git -C "$repo" log -2 --format='%an|%ae' | sort -u)" "$maintainer"
-
-    # On a branch of another fake author: that author.
-    git -C "$repo" switch -q -c topic
     git -C "$repo" -c user.name="${other%%|*}" -c user.email="${other##*|}" \
         commit -q --allow-empty -m "topic work"
     git-fake add --commits 2 "$repo"
     assert_equal "$(git -C "$repo" log -2 --format='%an|%ae' | sort -u)" "$other"
-
-    # Merging that branch does not hand the trunk over to its author.
-    git -C "$repo" switch -q main
-    git -C "$repo" -c user.name="${other%%|*}" -c user.email="${other##*|}" \
-        merge -q --no-ff -m "Merge branch 'topic'" topic
-    git-fake add --commits 1 "$repo"
-    assert_equal "$(git -C "$repo" log -1 --format='%an|%ae')" "$maintainer"
 }
 
 @test "Add: --start-date dates the first addition" {
@@ -951,6 +1129,7 @@ make_repo() {
 
     run git-fake add --commits 08 "$repo"
     assert_failure 9
+    assert_output --partial "--commits must be a non-negative integer"
     run git-fake add --start-date garbage "$repo"
     assert_failure 9
     run git-fake add "$repo" --commits

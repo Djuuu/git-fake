@@ -36,11 +36,12 @@ GIT_FAKE_AUTHOR_EMAIL=
 
 GIT_FAKE_OLD_HEAD=                 # add: HEAD before the run, empty in a repo without commits
 
-declare -A GIT_FAKE_USED_NAMES=()      # branch-name uniqueness
-declare -a GIT_FAKE_MAIN_CHAIN=()      # trunk's first-parent chain, oldest first
-declare -a GIT_FAKE_REMOTE_LIST=()     # $GIT_FAKE_REMOTES split, filled by validate_args
-declare -a GIT_FAKE_ACTIVE_BRANCHES=() # surviving branches, in creation order
-declare -A GIT_FAKE_BRANCH_BASE=()     # branch -> where its own history starts
+# -g: stay global even when a function sources this file, as the tests do.
+declare -gA GIT_FAKE_USED_NAMES=()      # branch-name uniqueness
+declare -ga GIT_FAKE_MAIN_CHAIN=()      # trunk's first-parent chain, oldest first
+declare -ga GIT_FAKE_REMOTE_LIST=()     # $GIT_FAKE_REMOTES split, filled by validate_args
+declare -ga GIT_FAKE_ACTIVE_BRANCHES=() # surviving branches, in creation order
+declare -gA GIT_FAKE_BRANCH_BASE=()     # branch -> where its own history starts
 
 ##  Presentation  #############################################################
 
@@ -1405,5 +1406,8 @@ main() {
 ERR_USER=9      # bad args / refusing to clobber a non-empty target
 ERR_GIT=10      # a git command failed
 ERR_INTERNAL=11 # a bug in this script, not something the user did
+
+# Stop here when sourced, e.g. by the tests.
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 
 main "$@"

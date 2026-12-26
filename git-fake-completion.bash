@@ -30,10 +30,21 @@ _GIT_FAKE_OPTION_GROUPS=(
     "-h --help --usage"
 )
 
+# What 'git-fake add' accepts.
+_GIT_FAKE_ADD_OPTION_GROUPS=(
+    "--commits"
+    "--merged"
+    "-b --branches"
+    "-c --commits-per-branch"
+    "-s --seed"
+    "--start-date"
+    "-h --help --usage"
+)
+
 # Options that consume the next word. Everything else is a boolean.
 _git_fake_takes_value() {
     case $1 in
-        -p | --preset | --base-branch | --trunk | --merged | \
+        -p | --preset | --base-branch | --trunk | --commits | --merged | \
             -b | --branches | -c | --commits-per-branch | \
             -r | --remotes | --diverge | -s | --seed | --start-date)
             return 0
@@ -54,17 +65,41 @@ _git_fake_group_spent() {
     return 1
 }
 
+# Also reached as 'git fake <Tab>': git's own completion calls _git_<command>
+# for a command it does not know, hence the search for where ours starts.
 _git_fake() {
     local cur prev i word group opts presets
+    local first=0 binary=${COMP_WORDS[0]}
+    local -a groups=("${_GIT_FAKE_OPTION_GROUPS[@]}")
     cur=${COMP_WORDS[COMP_CWORD]}
     prev=${COMP_WORDS[COMP_CWORD - 1]}
+
+    if [[ ${binary##*/} == git ]]; then
+        binary=git-fake
+        while ((first < COMP_CWORD)) && [[ ${COMP_WORDS[first]} != fake ]]; do
+            first=$((first + 1))
+        done
+        # git registers with nospace and adds its own.
+        compopt +o nospace
+    fi
+
+    # 'add' is only a subcommand as the very first word.
+    if ((COMP_CWORD > first + 1)) && [[ ${COMP_WORDS[first + 1]} == add ]]; then
+        groups=("${_GIT_FAKE_ADD_OPTION_GROUPS[@]}")
+        first=$((first + 1))
+    elif ((COMP_CWORD == first + 1)) && [[ add == "$cur"* ]]; then
+        # Directories remain an answer here, alongside the subcommand.
+        COMPREPLY=(add)
+        compopt -o plusdirs -o filenames
+        return
+    fi
 
     # Walk what is already on the line: which options are spent, and has the
     # positional target been given? A second positional is an error in git-fake,
     # so directories stop being a useful answer once one is present.
     local target_seen=0
     local -A used=()
-    for ((i = 1; i < COMP_CWORD; i++)); do
+    for ((i = first + 1; i < COMP_CWORD; i++)); do
         word=${COMP_WORDS[i]}
         # ':' is in COMP_WORDBREAKS, so an unquoted '09:00' arrives as
         # '09' ':' '00': a lone ':' and the word after it belong to the value.
@@ -88,7 +123,7 @@ _git_fake() {
     if _git_fake_takes_value "$prev"; then
         if [[ $prev == -p || $prev == --preset ]]; then
             # Ask the very binary being completed, not whatever is on PATH.
-            presets=$("${COMP_WORDS[0]}" --list-presets 2> /dev/null)
+            presets=$("$binary" --list-presets 2> /dev/null)
             mapfile -t COMPREPLY < <(compgen -W "$presets" -- "$cur")
         else
             COMPREPLY=()
@@ -98,7 +133,7 @@ _git_fake() {
 
     if [[ $cur == -* ]]; then
         opts=""
-        for group in "${_GIT_FAKE_OPTION_GROUPS[@]}"; do
+        for group in "${groups[@]}"; do
             _git_fake_group_spent "$group" && continue
             opts+=" $group"
         done

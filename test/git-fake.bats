@@ -681,6 +681,277 @@ assert_branch_name() {
 }
 
 ################################################################################
+# Add
+
+# A repository of the user's own: real identity, a file, a commit in the past.
+make_repo() {
+    git init -q "$1"
+    echo content > "$1/file"
+    git -C "$1" add file
+    GIT_AUTHOR_DATE="2024-03-01T12:00:00Z" GIT_COMMITTER_DATE="2024-03-01T12:00:00Z" \
+        git -C "$1" commit -q -m "real work"
+}
+
+@test "Add: Without options, one commit lands on the current branch" {
+    local repo="${BATS_TEST_TMPDIR}/repo" old
+    make_repo "$repo"
+    git -C "$repo" switch -q -c feature/mine
+    old=$(git -C "$repo" rev-parse HEAD)
+
+    cd "$repo"
+    run git-fake add
+    assert_success
+    assert_output --partial "reset --soft $old"
+
+    assert_equal "$(git symbolic-ref --short HEAD)" "feature/mine"
+    assert_equal "$(git rev-parse HEAD~1)" "$old"
+    assert_equal "$(git rev-parse main)" "$old"
+    assert_equal "$(git diff --name-only "$old" HEAD)" ""
+    refute [ "$(git log -1 --format=%ae)" = "real.user@invalid.test" ]
+    # The clock picks up from HEAD.
+    assert [ "$(git log -1 --format=%ct)" -gt "$(git log -1 --format=%ct "$old")" ]
+}
+
+@test "Add: Commits, merges and branches come in the requested numbers" {
+    local repo="${BATS_TEST_TMPDIR}/repo" old branch
+    make_repo "$repo"
+    old=$(git -C "$repo" rev-parse HEAD)
+
+    run git-fake add --seed 7 --commits 3 --merged 2 --branches 2 -c 4 "$repo"
+    assert_success
+
+    assert_equal "$(git -C "$repo" symbolic-ref --short HEAD)" "main"
+    assert_equal "$(git -C "$repo" rev-list --count --first-parent --no-merges "$old..main")" "3"
+    assert_equal "$(git -C "$repo" rev-list --count --merges "$old..main")" "2"
+    assert_equal "$(active_branches "$repo" | wc -l)" "2"
+
+    load_pools
+    while IFS= read -r branch; do
+        assert_branch_name "$branch"
+        assert_equal "$(git -C "$repo" merge-base main "$branch")" "$(git -C "$repo" rev-parse main)"
+        assert [ "$(git -C "$repo" rev-list --count "main..$branch")" -ge 1 ]
+        assert [ "$(git -C "$repo" rev-list --count "main..$branch")" -le 4 ]
+    done < <(active_branches "$repo")
+
+    # No commit is older than its parent.
+    local time parents parent
+    while read -r time parents; do
+        for parent in $parents; do
+            assert [ "$time" -gt "$(git -C "$repo" log -1 --format=%ct "$parent")" ]
+        done
+    done < <(git -C "$repo" log --all --format='%ct %P' "^$old")
+}
+
+@test "Add: The same seed adds the same thing to the same repository" {
+    local repo="${BATS_TEST_TMPDIR}/repo"
+    make_repo "$repo"
+    cp -r "$repo" "$repo-2"
+
+    git-fake add --seed 5 --commits 2 --merged 2 --branches 2 "$repo"
+    git-fake add --seed 5 --commits 2 --merged 2 --branches 2 "$repo-2"
+    assert_equal "$(graph "$repo")" "$(graph "$repo-2")"
+}
+
+@test "Add: A generated repository can be extended, and is not pushed" {
+    local repo="${BATS_TEST_TMPDIR}/demo" before
+    git-fake --seed 3 "$repo"
+    before=$(git -C "$repo" for-each-ref refs/remotes/)
+
+    # Same seed again: names drawn a second time must not collide.
+    git-fake add --seed 3 --branches 3 "$repo"
+    git-fake add --seed 3 --branches 3 "$repo"
+    git-fake add --commits 2 "$repo"
+
+    assert_equal "$(git -C "$repo" for-each-ref refs/remotes/)" "$before"
+    assert_equal "$(git -C "$repo" rev-list --count origin/main..main)" "2"
+    assert_equal "$(git -C "$repo" status --porcelain)" ""
+}
+
+@test "Add: Uncommitted work is left exactly as it was" {
+    local repo="${BATS_TEST_TMPDIR}/repo" old changes
+    make_repo "$repo"
+    echo staged > "$repo/staged"
+    git -C "$repo" add staged
+    echo changed > "$repo/file"
+    touch "$repo/untracked"
+    old=$(git -C "$repo" rev-parse HEAD)
+    changes=$(git -C "$repo" status --porcelain)
+
+    run git-fake add --commits 2 --branches 2 "$repo"
+    assert_success
+    assert_equal "$(git -C "$repo" status --porcelain)" "$changes"
+    assert_equal "$(git -C "$repo" log --all --name-only --format= "^$old")" ""
+
+    # A merge cannot run over a dirty index: refused before anything is added.
+    old=$(git -C "$repo" for-each-ref)
+    run git-fake add --commits 1 --merged 1 "$repo"
+    assert_failure 9
+    assert_output --partial "clean index"
+    assert_equal "$(git -C "$repo" for-each-ref)" "$old"
+}
+
+@test "Add: Neither hooks nor commit signing get in the way" {
+    local repo="${BATS_TEST_TMPDIR}/repo" hook
+    make_repo "$repo"
+    for hook in pre-commit commit-msg post-commit post-checkout pre-merge-commit post-merge; do
+        printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$repo/hook-ran" > "$repo/.git/hooks/$hook"
+        chmod +x "$repo/.git/hooks/$hook"
+    done
+    git -C "$repo" config commit.gpgSign true
+    git -C "$repo" config gpg.program false
+
+    run git-fake add --commits 1 --merged 1 --branches 1 "$repo"
+    assert_success
+    assert [ ! -e "$repo/hook-ran" ]
+}
+
+@test "Add: A detached HEAD is extended in place" {
+    local repo="${BATS_TEST_TMPDIR}/repo" old
+    make_repo "$repo"
+    old=$(git -C "$repo" rev-parse HEAD)
+    git -C "$repo" switch -q --detach
+
+    # Only branches: HEAD does not move, and there is nothing to warn about.
+    run git-fake add --branches 2 "$repo"
+    assert_success
+    refute_output --partial "HEAD is detached:"
+    assert_equal "$(git -C "$repo" rev-parse HEAD)" "$old"
+
+    run git-fake add --commits 1 --merged 1 --branches 1 "$repo"
+    assert_success
+    assert_output --partial "HEAD is detached:"
+    run git -C "$repo" symbolic-ref -q HEAD
+    assert_failure
+    assert_equal "$(git -C "$repo" rev-parse HEAD~2)" "$old"
+    assert_equal "$(git -C "$repo" rev-parse main)" "$old"
+}
+
+@test "Add: A repository without commits gets its initial commit" {
+    local repo="${BATS_TEST_TMPDIR}/empty"
+    git init -q "$repo"
+    run git-fake add --commits 2 "$repo"
+    assert_success
+    assert_equal "$(git -C "$repo" rev-list --count main)" "2"
+    assert_equal "$(git -C "$repo" log --format=%s --max-parents=0)" "chore: initial commit"
+
+    git init -q "$repo-2"
+    run git-fake add --branches 1 "$repo-2"
+    assert_success
+    assert_equal "$(git -C "$repo-2" rev-list --count main)" "1"
+    assert_equal "$(active_branches "$repo-2" | wc -l)" "1"
+}
+
+@test "Add: Generated names keep clear of existing branches" {
+    local repo="${BATS_TEST_TMPDIR}/repo" kind count=6
+    make_repo "$repo"
+    load_pools
+    # A branch named after a kind blocks the whole '<kind>/' namespace. Leave
+    # a single kind usable, so any draw of another one would fail.
+    for kind in "${GIT_FAKE_BRANCH_KINDS[@]:1}"; do
+        git -C "$repo" branch "$kind"
+    done
+
+    run git-fake add --branches "$count" "$repo"
+    assert_success
+    assert_equal \
+        "$(git -C "$repo" for-each-ref --format='x' "refs/heads/${GIT_FAKE_BRANCH_KINDS[0]}/" | wc -l)" "$count"
+}
+
+@test "Add: Commits carry on with the current branch's author" {
+    local repo="${BATS_TEST_TMPDIR}/repo"
+    make_repo "$repo"
+    load_pools
+    local maintainer=${GIT_FAKE_AUTHORS[0]} other=${GIT_FAKE_AUTHORS[1]}
+
+    # After a real person's commit: the maintainer, never that person.
+    git-fake add --commits 2 "$repo"
+    assert_equal "$(git -C "$repo" log -2 --format='%an|%ae' | sort -u)" "$maintainer"
+
+    # On a branch of another fake author: that author.
+    git -C "$repo" switch -q -c topic
+    git -C "$repo" -c user.name="${other%%|*}" -c user.email="${other##*|}" \
+        commit -q --allow-empty -m "topic work"
+    git-fake add --commits 2 "$repo"
+    assert_equal "$(git -C "$repo" log -2 --format='%an|%ae' | sort -u)" "$other"
+
+    # Merging that branch does not hand the trunk over to its author.
+    git -C "$repo" switch -q main
+    git -C "$repo" -c user.name="${other%%|*}" -c user.email="${other##*|}" \
+        merge -q --no-ff -m "Merge branch 'topic'" topic
+    git-fake add --commits 1 "$repo"
+    assert_equal "$(git -C "$repo" log -1 --format='%an|%ae')" "$maintainer"
+}
+
+@test "Add: --start-date dates the first addition" {
+    local repo="${BATS_TEST_TMPDIR}/repo"
+    make_repo "$repo"
+    git-fake add --commits 2 --start-date "2030-05-01 10:00:00 UTC" "$repo"
+    assert_equal "$(git -C "$repo" log -1 --format=%ct HEAD~1)" "$(date -d '2030-05-01 10:00:00 UTC' +%s)"
+}
+
+@test "Add: What cannot be extended is refused, untouched" {
+    local repo="${BATS_TEST_TMPDIR}/repo" refs
+    make_repo "$repo"
+    refs=$(git -C "$repo" for-each-ref)
+
+    mkdir "${BATS_TEST_TMPDIR}/plain"
+    git init -q --bare "${BATS_TEST_TMPDIR}/bare"
+    local target
+    for target in plain bare missing; do
+        run git-fake add "${BATS_TEST_TMPDIR}/$target"
+        assert_failure 9
+        assert_output --partial "is not a git working copy"
+    done
+
+    run git-fake add --commits 0 "$repo"
+    assert_failure 9
+    assert_output --partial "Nothing to add"
+
+    run git-fake add --commits 08 "$repo"
+    assert_failure 9
+    run git-fake add --start-date garbage "$repo"
+    assert_failure 9
+    run git-fake add "$repo" --commits
+    assert_failure 9
+
+    # Options that only make sense when generating, --force above all.
+    run git-fake add --force "$repo"
+    assert_failure 9
+    assert_output --partial "Unknown option for 'add': --force"
+
+    cd "${BATS_TEST_TMPDIR}"
+    run git-fake --seed 1 add
+    assert_failure 9
+    assert_output --partial "must be the first argument"
+    assert [ ! -e add ]
+
+    assert_equal "$(git -C "$repo" for-each-ref)" "$refs"
+}
+
+@test "Add: An operation in progress is refused" {
+    local repo="${BATS_TEST_TMPDIR}/repo" head
+    make_repo "$repo"
+    git -C "$repo" switch -q -c other
+    echo other > "$repo/file"
+    git -C "$repo" commit -q -am other
+    git -C "$repo" switch -q main
+    echo main > "$repo/file"
+    git -C "$repo" commit -q -am main
+    head=$(git -C "$repo" rev-parse HEAD)
+
+    local operation
+    for operation in merge rebase cherry-pick; do
+        run git -C "$repo" "$operation" other
+        assert_failure
+        run git-fake add "$repo"
+        assert_failure 9
+        assert_output --partial "in progress"
+        git -C "$repo" "$operation" --abort
+        assert_equal "$(git -C "$repo" rev-parse HEAD)" "$head"
+    done
+}
+
+################################################################################
 # Completion
 
 # Drive the completion the way readline would: the words already on the line,
@@ -764,7 +1035,7 @@ complete_line() {
 }
 
 @test "Completion: Directories are offered for the target, but only until one is given" {
-    run complete_line ''
+    run complete_line ./
     assert_output "compopt -o dirnames"
 
     run complete_line --seed 42 ''
@@ -776,6 +1047,46 @@ complete_line() {
     # Options stay available after the target.
     run complete_line /tmp/demo -
     assert_line "--trunk"
+}
+
+@test "Completion: 'add' is offered first, along with directories" {
+    run complete_line ''
+    assert_line "add"
+    assert_line "compopt -o plusdirs -o filenames"
+
+    run complete_line --seed 42 a
+    refute_line "add"
+}
+
+@test "Completion: 'add' has its own options, and still takes a directory" {
+    run complete_line add -
+    assert_line "--commits"
+    assert_line "--branches"
+    refute_line "--trunk"
+    refute_line "--force"
+
+    run complete_line add --commits ''
+    assert_output ""
+
+    run complete_line add ''
+    assert_output "compopt -o dirnames"
+
+    run complete_line add /tmp/demo ''
+    assert_output ""
+}
+
+# git's completion calls _git_fake itself, with its own words on the line.
+@test "Completion: 'git fake' completes like git-fake" {
+    source "${BATS_TEST_DIRNAME}"/../git-fake-completion.bash
+    compopt() { :; }
+
+    COMP_WORDS=(git -C /tmp fake add --com) COMP_CWORD=5 COMPREPLY=()
+    _git_fake
+    assert_equal "${COMPREPLY[*]}" "--commits --commits-per-branch"
+
+    COMP_WORDS=(git fake --tr) COMP_CWORD=2 COMPREPLY=()
+    _git_fake
+    assert_equal "${COMPREPLY[*]}" "--trunk"
 }
 
 @test "Completion: A value split on ':' still counts as one word" {

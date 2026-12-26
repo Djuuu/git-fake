@@ -30,6 +30,8 @@ report              print the graph
 
 Everything downstream of `parse_args` reads `GIT_FAKE_*` globals; there is no argument threading between stages.
 
+`git-fake add` is the one other mode, with its own pipeline — see [Extending a repository](#extending-a-repository).
+
 ## Configuration model
 
 Precedence is **CLI flag > preset > baseline default**,
@@ -297,6 +299,54 @@ a branch forked at the tip simply runs past the trunk's tip instead.
 Splitting generation into two phases is what makes this possible:
 the whole first-parent chain must exist before a fork point can be weighted against it.
 
+## Extending a repository
+
+`git-fake add [repo-dir]` puts commits, merged branches and active branches on top of the current HEAD:
+
+```
+parse_add_args / apply_add_defaults / validate_add_args
+check_repo_state       refuse what cannot be extended   <- nothing is written before this passes
+print_add_config
+reserve_branch_names
+add_to_repo            commits, then merges, then active branches
+report_additions       graph of the additions only, and how to undo them
+```
+
+It is a **subcommand** rather than an option because the shared options would change meaning
+(`--trunk` counts the initial commit, `--force` wipes),
+and rather than detection of a surrounding repository because the same command line
+would then create or modify depending on the cwd.
+The verb being explicit, any repository is accepted, not only a generated one.
+`add` is recognized as the first word only; anywhere else it is an error, not a target named `add`.
+
+There are no presets, and the defaults add nothing that was not asked for — save one commit when nothing was.
+
+**The repository may be a real one**, which generation never has to consider:
+
+- `commit()` passes `--only`, which without a path ignores the index.
+  A plain `--allow-empty` would sweep the user's staged files into the fake commit.
+  `git merge` has no equivalent, so `--merged` is refused over a dirty index.
+- The `git()` wrapper disables hooks and commit signing on every call, in both modes.
+- Trees are *not* empty here, so nothing that relies on that (`rewind_branch`) may be used.
+- Nothing is pushed: the remotes may be real too.
+- `validate_base_branch` does not apply, as sitting on `feature/foo` is perfectly normal.
+  `reserve_branch_names` registers the existing branches and their parent paths as used,
+  and drops a kind altogether when a branch bears exactly its name.
+
+`GIT_FAKE_BASE_BRANCH` holds the current branch, and is **empty on a detached HEAD**,
+where `branch_off` returns to the commit instead.
+Forking from an older commit is thus a matter of `git switch --detach <commit>` first, and needs no option.
+A repository without commits gets its initial commit even under `--commits 0`, since branches need something to fork from.
+
+The clock resumes one `tick` after HEAD's commit date, or starts at `--start-date` when given.
+Active branches all fork from the same HEAD, so each starts over from the same moment.
+
+Commits on the current branch carry on with the author of its last non-merge first-parent commit (`resume_author`):
+the maintainer on a generated trunk, the branch's own author on a generated branch —
+without having to guess which branch is the default one.
+Only pool authors are carried on; after anyone else's commit the maintainer takes over,
+so that a real person never signs a fake commit.
+
 ## Safety
 
 Destructive operations are scoped to the target directory and nothing else:
@@ -329,6 +379,10 @@ rather than a bare `git-fake`, so `./git-fake -p <Tab>` offers the local script'
 ```bash
 presets=$("${COMP_WORDS[0]}" --list-presets 2> /dev/null)
 ```
+
+`_git_fake` is also what git's own completion looks up for `git fake <Tab>`,
+so it locates the `fake` word first; presets then come from the `git-fake` on the `PATH`.
+`add` is offered as the first word only, alongside directories (`plusdirs`), and has its own option table.
 
 Adding a `preset_*` function therefore changes the offer with no edit here.
 

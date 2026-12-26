@@ -44,12 +44,15 @@ Authors are fake too, so your own name and email never end up in a demo reposito
 * GNU `date`, and the usual `find`, `grep` and `awk`
 
 **Note for macOS users:**
-> git-fake is not tested on macOS, whose own versions of bash and `date` are not suitable.
-> The Homebrew ones should do, provided the GNU tools come first in your `PATH`:
+> The versions of bash and `date` that come with macOS are not suitable.
+> Install more recent ones with Homebrew, and put the GNU tools first in your `PATH`:
 > ```shell
 > brew install bash coreutils
 > PATH="$(brew --prefix)/opt/coreutils/libexec/gnubin:$PATH"
 > ```
+
+**Note for Windows users:**
+> Use Git Bash, which comes with [Git for Windows](https://gitforwindows.org/) and includes everything needed.
 
 ### Command
 

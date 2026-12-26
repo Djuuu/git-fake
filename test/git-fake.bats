@@ -907,7 +907,9 @@ make_repo() {
 
     local remote
     for remote in origin upstream fork; do
-        assert_regex "$(git -C "$repo" remote get-url "$remote")" "^${repo}/\.remotes/$remote$"
+        # Same directory rather than same string: on Windows, git holds 'C:/...'
+        # where bash says '/tmp/...'.
+        assert [ "$(git -C "$repo" remote get-url "$remote")" -ef "$repo/.remotes/$remote" ]
         run git -C "$repo" fetch "$remote"
         assert_success
     done

@@ -8,6 +8,12 @@
 # 'git-fake add' extends an existing repository in the same way.
 # Requires bash 4.3+, git 2.28+ and GNU date.
 
+# First of all: older versions already fail on the declarations below.
+if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 403)); then
+    echo "git-fake requires bash 4.3+ (running: $BASH_VERSION)" >&2
+    exit 9  # ERR_USER, not defined yet
+fi
+
 ##  Globals  ##################################################################
 
 GIT_FAKE_TARGET=""                 # positional [target-dir]
@@ -61,7 +67,7 @@ colorize() {
     shift
 
     if ! has_colors; then
-        printf '%b' "$input"
+        printf '%s' "$input"
         return
     fi
 
@@ -73,7 +79,7 @@ colorize() {
     for style in "$@"; do
         printf '%s' "${!style}"
     done
-    printf '%b%s' "$input" "$reset"
+    printf '%s%s' "$input" "$reset"
 }
 
 echolor() {
@@ -608,11 +614,16 @@ jump() {
 
 ##  Git helpers  ##############################################################
 
-# Every git call goes through here: the user's hooks and commit signing have no
+# Every git call goes through here: the user's hooks and signing settings have no
 # business with fake commits, whether configured globally or, for 'add', in the
 # repository being extended.
 git() {
-    command git -c core.hooksPath=/dev/null -c commit.gpgSign=false "$@"
+    command git \
+      -c commit.gpgSign=false \
+      -c core.hooksPath=/dev/null \
+      -c merge.verifySignatures=false \
+      -c push.gpgSign=false \
+      "$@"
 }
 
 # Run a commit-creating git command on the virtual clock, as the current
@@ -1278,6 +1289,16 @@ validate_remotes() {
 
 ##  Main  #####################################################################
 
+# Drop inherited variables that would redirect the run away from its target:
+# CDPATH takes 'cd demo' to another 'demo' than the one just created -- which
+# --rm would then delete -- and GIT_DIR and the like, which git exports to hooks
+# and to aliases, send every commit to the repository they name.
+reset_environment() {
+    unset CDPATH
+    # shellcheck disable=SC2046  # one variable name per word
+    unset $(git rev-parse --local-env-vars)
+}
+
 dir_not_empty() {
     local dir=$1
     [[ -d $dir ]] || return 1
@@ -1293,6 +1314,11 @@ is_git_fake_output() {
 
 resolve_start_date() {
     GIT_FAKE_NOW=$(date -d "$GIT_FAKE_START" +%s 2> /dev/null) || {
+        # The default date would fail as well: blame 'date', not the value.
+        if ! date -d @0 > /dev/null 2>&1; then
+            error "git-fake requires GNU date (on macOS: brew install coreutils, see the README)"
+            exit "$ERR_USER"
+        fi
         error "Invalid --start-date: '$GIT_FAKE_START'"
         exit "$ERR_USER"
     }
@@ -1433,6 +1459,8 @@ main_add() {
 }
 
 main() {
+    reset_environment
+
     if [[ ${1:-} == add ]]; then
         shift
         main_add "$@"
@@ -1506,7 +1534,9 @@ main() {
         return
     fi
 
-    echolor "cd $GIT_FAKE_REPO && git log --graph --oneline --all --decorate" gray
+    local repo
+    printf -v repo '%q' "$GIT_FAKE_REPO"
+    echolor "cd $repo && git log --graph --oneline --all --decorate" gray
 }
 
 ##  Exit codes  ###############################################################

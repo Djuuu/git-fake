@@ -967,6 +967,67 @@ make_repo() {
     assert [ ! -e "$target" ]
 }
 
+@test "Layout & safety: An exported CDPATH does not divert the target" {
+    local other="${BATS_TEST_TMPDIR}/other"
+    mkdir -p "$other/demo" "${BATS_TEST_TMPDIR}/work"
+    touch "$other/demo/precious"
+    cd "${BATS_TEST_TMPDIR}/work"
+
+    CDPATH=$other run git-fake --preset minimal --rm demo
+    assert_success
+    assert [ ! -e demo ]
+    assert [ -e "$other/demo/precious" ]
+    assert [ ! -e "$other/demo/.git" ]
+}
+
+@test "Layout & safety: An inherited GIT_DIR does not divert the commits" {
+    local victim="${BATS_TEST_TMPDIR}/victim" target="${BATS_TEST_TMPDIR}/repo" refs
+    make_repo "$victim"
+    refs=$(git -C "$victim" for-each-ref)
+
+    GIT_DIR="$victim/.git" run git-fake "$target"
+    assert_success
+    assert [ -d "$target/.git" ]
+
+    GIT_DIR="$victim/.git" run git-fake add --branches 1 "$target"
+    assert_success
+
+    assert_equal "$(git -C "$victim" for-each-ref)" "$refs"
+    assert_equal "$(git -C "$victim" remote)" ""
+}
+
+@test "Layout & safety: The user's signing settings do not get in the way" {
+    local config="${BATS_TEST_TMPDIR}/gitconfig"
+    git config --file "$config" commit.gpgSign true
+    git config --file "$config" gpg.program false
+    git config --file "$config" merge.verifySignatures true
+    git config --file "$config" push.gpgSign true
+
+    GIT_CONFIG_GLOBAL=$config run git-fake --merged 1 "${BATS_TEST_TMPDIR}/repo"
+    assert_success
+}
+
+@test "Layout & safety: The suggested command survives an awkward path" {
+    local target="${BATS_TEST_TMPDIR}/it's a\tdemo" last
+    run git-fake --preset minimal "$target"
+    assert_success
+
+    last=${lines[${#lines[@]} - 1]}
+    run bash -c "${last%% && *} && pwd"
+    assert_success
+    assert_output "$target"
+}
+
+@test "Layout & safety: A date command other than GNU's is reported as such" {
+    date() { return 1; }
+    export -f date  # git-fake runs in a process of its own
+
+    run git-fake "${BATS_TEST_TMPDIR}/repo"
+    assert_failure 9
+    assert_output --partial "requires GNU date"
+    assert [ ! -e "${BATS_TEST_TMPDIR}/repo" ]
+}
+
 ################################################################################
 # Add
 

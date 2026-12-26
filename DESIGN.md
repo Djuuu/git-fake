@@ -6,9 +6,11 @@
 and a configurable branch/merge topology.
 
 Commits are empty (`--allow-empty`) — the topology and metadata are the product, file content is irrelevant.
-Bash and git, plus the usual coreutils.
+Bash and git, plus the usual command-line utilities (coreutils, `find`, `grep`, `awk`).
 The floors are bash 4.3 (`local -n` namerefs), git 2.28 (`init -b`) and GNU `date -d`,
-the last of which rules out a stock macOS.
+which rule out a stock macOS.
+The bash version is checked at the very top of the script, before the first `declare -g` can fail on it;
+a non-GNU `date` is only looked for once resolving a date has failed.
 
 ## Architecture at a glance
 
@@ -16,6 +18,7 @@ One procedural engine, one executable file.
 A run is a straight pipeline:
 
 ```
+reset_environment   drop inherited CDPATH, GIT_DIR…
 parse_args          CLI flags set GIT_FAKE_* directly
 preset_<name>       fills still-unset knobs
 apply_baseline_defaults
@@ -198,6 +201,7 @@ that leaves relative forms like `--start-date "3 weeks ago"` usable.
 > a new knob, a reweighted pick, an extra pool entry — shifts everything downstream of it,
 > and the same seed then yields a different repository.
 > That is expected and needs no migration note: seeds identify a repository within a version, nothing more.
+> The bash version matters too: 5.1 changed the generator behind `$RANDOM`.
 > The practical consequence is a rule for tests, below — no assertion may encode what a seed produced *before* a change.
 
 ```bash
@@ -335,7 +339,7 @@ There are no presets, and the defaults add nothing that was not asked for — sa
 - `commit()` passes `--only`, which without a path ignores the index.
   A plain `--allow-empty` would sweep the user's staged files into the fake commit.
   `git merge` has no equivalent, so `--merged` is refused over a dirty index.
-- The `git()` wrapper disables hooks and commit signing on every call, in both modes.
+- The `git()` wrapper disables hooks, signing and signature checks on every call, in both modes.
 - Trees are *not* empty here, so nothing that relies on that (`rewind_branch`) may be used.
 - Nothing is pushed: the remotes may be real too.
 - `validate_base_branch` does not apply, as sitting on `feature/foo` is perfectly normal.
@@ -370,6 +374,15 @@ Destructive operations are scoped to the target directory and nothing else:
   then `rm -rf --preserve-root` the target.
   No confirmation prompt:
   the script created the directory moments earlier and the user asked for this on the command line.
+
+`reset_environment()` runs first, because inherited variables can move the target itself:
+
+- With `CDPATH` exported, `cd demo` may enter another `demo` than the one `mkdir` just created,
+  which `--rm` would then delete.
+- `GIT_DIR` and the like, which git exports to hooks and to aliases run from a linked worktree,
+  would send every commit to the repository they name.
+  The list comes from `git rev-parse --local-env-vars`.
+  `git-fake add` therefore only ever finds its repository from its `repo-dir` argument or the current directory.
 
 The clock is resolved before any filesystem side effect,
 so a typo'd `--start-date` cannot cost the user a `--force`'d directory.

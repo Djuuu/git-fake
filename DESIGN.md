@@ -463,7 +463,8 @@ a stray one would put escape sequences in every `$output`.
 
 ## Conventions
 
-House style, shared with git-context-graph and git-mr:
+House style, shared with [git-context-graph](https://github.com/Djuuu/git-context-graph)
+and [git-mr](https://github.com/Djuuu/git-mr):
 `#!/usr/bin/env bash`;
 **no** `set -eu` — load-bearing calls are guarded individually with `|| exit "$ERR_*"`;
 4-space indent;

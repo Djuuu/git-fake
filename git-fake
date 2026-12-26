@@ -1018,11 +1018,9 @@ preset_minimal() {
 # with two, every remote tends to end up holding the same thing.
 preset_multi_remote() {
     : "${GIT_FAKE_REMOTES:=origin,upstream,fork}"
-    : "${GIT_FAKE_BASE_BRANCH:=main}"
     : "${GIT_FAKE_TRUNK:=8}"
     : "${GIT_FAKE_MERGED:=3}"
     : "${GIT_FAKE_BRANCHES:=5}"
-    : "${GIT_FAKE_COMMITS_PER_BRANCH:=3}"
 }
 
 apply_baseline_defaults() {

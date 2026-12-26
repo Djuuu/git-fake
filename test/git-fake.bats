@@ -269,6 +269,19 @@ assert_branch_name() {
     assert_line --regexp '^  seed +random'
 }
 
+@test "Arguments: --remotes none stands alone" {
+    local target="${BATS_TEST_TMPDIR}/never"
+
+    run git-fake --remotes origin,none "$target"
+    assert_failure 9
+    assert_output --partial "'none' cannot be combined"
+
+    run git-fake --remotes none --diverge 2 "$target"
+    assert_failure 9
+    assert_output --partial "--diverge needs a remote"
+    assert [ ! -e "$target" ]
+}
+
 ################################################################################
 # Determinism
 
@@ -601,6 +614,21 @@ assert_branch_name() {
     # A preset only fills in what the command line left unset.
     git-fake --preset minimal --trunk 3 --force "$repo"
     assert_equal "$(git -C "$repo" rev-list --all --count)" "3"
+}
+
+@test "Topology: --remotes none leaves the repository without any remote" {
+  local repo="${BATS_TEST_TMPDIR}/lonely"
+
+  git-fake --remotes none --merged 1 --branches 2 "$repo"
+  assert_equal "$(git -C "$repo" remote)" ""
+  assert_equal "$(git -C "$repo" for-each-ref refs/remotes/)" ""
+  assert_equal "$(git -C "$repo" for-each-ref --format='%(upstream)' refs/heads/ | sort -u)" ""
+  assert_equal "$(active_branches "$repo" | wc -l)" "2"
+  assert_equal "$(git -C "$repo" status --porcelain)" ""
+
+  # Still recognized as generated.
+  run git-fake --remotes none --force "$repo"
+  assert_success
 }
 
 ################################################################################

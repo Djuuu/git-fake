@@ -87,6 +87,10 @@ and points each local branch at its counterpart the way a clone's would.
 Each **subsequent** remote gets the trunk plus a coin-flipped subset of the active branches
 (`push_subset_to`), and sets no tracking — a fork's shape, with tracking still pointing at the first remote.
 
+`--remotes none` creates no remote and pushes nothing; `none` is therefore reserved, and refused inside a list.
+`--diverge` is refused along with it, having no upstream to measure against.
+`.remotes/` is still created, holding only its `.gitignore`: that is the mark `--force` recognizes a generated repository by.
+
 Tracking is set with an explicit `git branch --set-upstream-to` rather than `push -u`,
 because `-u` keys off the *source* ref, and that is not a branch when `--diverge` publishes `$ref~N`.
 

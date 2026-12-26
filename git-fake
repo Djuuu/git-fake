@@ -18,7 +18,7 @@ GIT_FAKE_TRUNK=""                  # --trunk
 GIT_FAKE_MERGED=""                 # --merged
 GIT_FAKE_BRANCHES=""               # -b|--branches
 GIT_FAKE_COMMITS_PER_BRANCH=""     # -c|--commits-per-branch
-GIT_FAKE_REMOTES=""                # -r|--remotes; comma-separated names
+GIT_FAKE_REMOTES=""                # -r|--remotes; comma-separated names, or "none"
 GIT_FAKE_DIVERGE=""                # --diverge; max gap from upstream, 0 = off
 GIT_FAKE_SEED=""                   # -s|--seed; empty = non-deterministic
 GIT_FAKE_START=""                  # --start-date
@@ -136,6 +136,7 @@ ${b}OPTIONS${r}
         Bare remotes to create, comma-separated (default: origin). The first
         one holds every branch and is what local branches track; each of the
         others gets the trunk plus a random subset of the active branches.
+        'none' creates no remote at all.
 
     ${b}--diverge${r} ${u}N${r}
         Leave branches out of sync with their upstream, by up to N commits of
@@ -827,9 +828,10 @@ build_repo() {
     # lags are all measured from it.
     capture_branch_bases
 
-    # The first remote is complete; the rest get a subset.
+    # The first remote is complete; the rest get a subset. '--remotes none'
+    # leaves the list empty, and nothing to push.
     local remote
-    push_all_to "${GIT_FAKE_REMOTE_LIST[0]}"
+    ((${#GIT_FAKE_REMOTE_LIST[@]})) && push_all_to "${GIT_FAKE_REMOTE_LIST[0]}"
     for remote in "${GIT_FAKE_REMOTE_LIST[@]:1}"; do
         push_subset_to "$remote"
     done
@@ -1134,6 +1136,15 @@ validate_base_branch() {
 # The whole list is matched in one go rather than name by name: 'read -a' drops
 # a single trailing empty field, so 'a,' would otherwise slip through as 'a'.
 validate_remotes() {
+    if [[ $GIT_FAKE_REMOTES == none ]]; then
+        if ((GIT_FAKE_DIVERGE)); then
+            error "--diverge needs a remote to diverge from, but --remotes is 'none'"
+            exit "$ERR_USER"
+        fi
+        GIT_FAKE_REMOTE_LIST=()
+        return
+    fi
+
     local name='[A-Za-z0-9][A-Za-z0-9._-]*'
     if [[ ! $GIT_FAKE_REMOTES =~ ^$name(,$name)*$ ]]; then
         error "--remotes must be comma-separated remote names (got: '$GIT_FAKE_REMOTES')"
@@ -1144,6 +1155,10 @@ validate_remotes() {
 
     local -A seen=()
     for name in "${GIT_FAKE_REMOTE_LIST[@]}"; do
+        if [[ $name == none ]]; then
+            error "--remotes: 'none' cannot be combined with remote names"
+            exit "$ERR_USER"
+        fi
         if [[ -n ${seen[$name]:-} ]]; then
             error "--remotes: duplicate remote name '$name'"
             exit "$ERR_USER"
